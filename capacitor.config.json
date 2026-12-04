@@ -1,7 +1,0 @@
-{
-  "appId": "com.toolbox.app",
-  "appName": "ToolBox",
-  "webDir": "www",
-  "backgroundColor": "#0b0c11",
-  "plugins": { "CapacitorHttp": { "enabled": true } }
-}
