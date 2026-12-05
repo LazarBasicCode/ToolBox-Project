@@ -1,12 +1,44 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
-import 'package:gal/gal.dart';
+import 'package:flutter/physics.dart' as phys;
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:url_launcher/url_launcher.dart';
+
+// ===========================================================================
+// Konstanta & helper
+// ===========================================================================
+
+const _muted = Color(0xFF9A9CA5);
+const _cardColor = Color(0xE60E0F12);
+
+/// true = api putih/abu (hitam-putih). false = api oranye.
+const bool kMonoFlame = true;
+
+// Pegas "jelly" ala iOS: sedikit underdamped sehingga membal halus.
+const _jelly = phys.SpringDescription(mass: 1, stiffness: 420, damping: 24);
+const _follow = phys.SpringDescription(mass: 1, stiffness: 800, damping: 44);
+
+Color _w(double o) => Color.fromRGBO(255, 255, 255, _cl(o, 0, 1));
+
+double _cl(double v, double a, double b) => v < a ? a : (v > b ? b : v);
+
+void _springTo(
+  AnimationController c,
+  double target, {
+  phys.SpringDescription spring = _jelly,
+}) {
+  c.animateWith(phys.SpringSimulation(spring, c.value, target, c.velocity));
+}
+
+// ===========================================================================
+// main
+// ===========================================================================
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -31,9 +63,20 @@ class ToolboxApp extends StatelessWidget {
       darkTheme: ThemeData(
         brightness: Brightness.dark,
         useMaterial3: true,
-        colorSchemeSeed: const Color(0xFF7A5CFF),
+        colorScheme: const ColorScheme.dark(
+          primary: Colors.white,
+          onPrimary: Colors.black,
+          secondary: Colors.white,
+          surface: Color(0xFF0E0F12),
+        ),
+        textSelectionTheme:
+            const TextSelectionThemeData(cursorColor: Colors.white),
+        progressIndicatorTheme: ProgressIndicatorThemeData(
+          color: Colors.white,
+          linearTrackColor: _w(.12),
+        ),
       ),
-      // Paket glass tidak menyediakan Material ancestor; tanpa ini teks bergaris kuning.
+      // Paket glass tidak menyediakan Material ancestor.
       builder: (context, child) =>
           Material(type: MaterialType.transparency, child: child!),
       home: const Shell(),
@@ -41,9 +84,9 @@ class ToolboxApp extends StatelessWidget {
   }
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // Shell: GlassScaffold + GlassTabBar.minimizable
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
 class Shell extends StatefulWidget {
   const Shell({super.key});
@@ -55,8 +98,10 @@ class Shell extends StatefulWidget {
 class _ShellState extends State<Shell> {
   int _tab = 0;
   final List<String> _history = [];
+  final List<int> _visits = [0, 0, 0, 0];
+  final _homeKey = GlobalKey<_HomePageState>();
 
-  // Bar mengecil jadi lingkaran saat scroll turun, membesar lagi saat scroll naik / tap.
+  // Bar mengecil jadi lingkaran saat scroll turun, membesar saat scroll naik / tap.
   final _minimize = GlassTabBarMinimizeController(
     behavior: GlassBarMinimizeBehavior.onScrollDown,
   );
@@ -69,13 +114,18 @@ class _ShellState extends State<Shell> {
 
   void _saved(String name) => setState(() => _history.insert(0, name));
 
-  void _goHome() => setState(() => _tab = 0);
+  void _openTikTok() {
+    setState(() => _tab = 0);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _homeKey.currentState?.openTikTok();
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final pages = <Widget>[
-      HomePage(history: _history, onSaved: _saved),
-      SearchPage(onOpenTikTok: _goHome),
+      HomePage(key: _homeKey, history: _history, onSaved: _saved),
+      SearchPage(onOpenTikTok: _openTikTok),
       LibraryPage(history: _history),
       const MePage(),
     ];
@@ -83,23 +133,64 @@ class _ShellState extends State<Shell> {
     return GlassScaffold(
       background: Image.asset('assets/wallpaper.jpg', fit: BoxFit.cover),
       statusBarStyle: GlassStatusBarStyle.light,
-      body: Stack(
-        children: [
-          NotificationListener<ScrollNotification>(
-            onNotification: (n) {
-              _minimize.handleNotification(n);
-              return false;
-            },
-            child: pages[_tab],
-          ),
-          if (_history.isNotEmpty)
+      body: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          _minimize.handleNotification(n);
+          return false;
+        },
+        child: Stack(
+          children: [
+            for (var i = 0; i < pages.length; i++)
+              Positioned.fill(
+                child: TickerMode(
+                  enabled: i == _tab,
+                  child: IgnorePointer(
+                    ignoring: i != _tab,
+                    child: AnimatedOpacity(
+                      opacity: i == _tab ? 1 : 0,
+                      duration: const Duration(milliseconds: 320),
+                      curve: Curves.easeOutCubic,
+                      child: AnimatedSlide(
+                        offset: i == _tab ? Offset.zero : const Offset(0, .03),
+                        duration: const Duration(milliseconds: 420),
+                        curve: Curves.easeOutCubic,
+                        child: KeyedSubtree(
+                          key: ValueKey('p$i-${_visits[i]}'),
+                          child: pages[i],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             Positioned(
               left: 16,
               right: 16,
               bottom: MediaQuery.of(context).padding.bottom + 96,
-              child: _MiniPill(name: _history.first),
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 450),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                transitionBuilder: (child, anim) => FadeTransition(
+                  opacity: anim,
+                  child: SlideTransition(
+                    position: Tween<Offset>(
+                      begin: const Offset(0, .7),
+                      end: Offset.zero,
+                    ).animate(anim),
+                    child: child,
+                  ),
+                ),
+                child: _history.isEmpty
+                    ? const SizedBox(key: ValueKey('no-pill'))
+                    : TpPill(
+                        key: ValueKey('${_history.length}-${_history.first}'),
+                        name: _history.first,
+                      ),
+              ),
             ),
-        ],
+          ],
+        ),
       ),
       bottomBar: GlassTabBar.minimizable(
         tabs: const [
@@ -110,7 +201,10 @@ class _ShellState extends State<Shell> {
         ],
         selectedIndex: _tab,
         onTabSelected: (i) {
-          setState(() => _tab = i);
+          setState(() {
+            if (i != 0 && i != _tab) _visits[i]++;
+            _tab = i;
+          });
           _minimize.expand();
         },
         minimizeController: _minimize,
@@ -120,19 +214,41 @@ class _ShellState extends State<Shell> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Helper tampilan
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// Widget dasar: kaca, animasi masuk, tekan, reveal
+// ===========================================================================
 
 EdgeInsets _pagePadding(BuildContext context) => EdgeInsets.fromLTRB(
       18,
       MediaQuery.of(context).padding.top + 28,
       18,
-      160, // ruang untuk navbar kaca di bawah
+      170,
     );
 
-const _cardColor = Color(0xE614161C);
-const _muted = Color(0xFF9A9CA5);
+InputDecoration _fieldDeco(String hint, {IconData? icon}) => InputDecoration(
+      hintText: hint,
+      hintStyle: const TextStyle(color: _muted),
+      prefixIcon: icon == null ? null : Icon(icon, color: _muted),
+      filled: true,
+      fillColor: _w(.07),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(28),
+        borderSide: BorderSide.none,
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(28),
+        borderSide: BorderSide(color: _w(.35)),
+      ),
+    );
+
+String _greeting() {
+  final h = DateTime.now().hour;
+  if (h < 11) return 'Selamat pagi';
+  if (h < 15) return 'Selamat siang';
+  if (h < 18) return 'Selamat sore';
+  return 'Selamat malam';
+}
 
 class _Card extends StatelessWidget {
   const _Card({required this.child, this.padding = const EdgeInsets.all(18)});
@@ -147,6 +263,7 @@ class _Card extends StatelessWidget {
       decoration: BoxDecoration(
         color: _cardColor,
         borderRadius: BorderRadius.circular(28),
+        border: Border.all(color: _w(.06)),
       ),
       child: child,
     );
@@ -171,17 +288,782 @@ class _Title extends StatelessWidget {
       );
 }
 
-String _greeting() {
-  final h = DateTime.now().hour;
-  if (h < 11) return 'Selamat pagi';
-  if (h < 15) return 'Selamat siang';
-  if (h < 18) return 'Selamat sore';
-  return 'Selamat malam';
+class _Caption extends StatelessWidget {
+  const _Caption(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(6, 16, 0, 8),
+        child: Text(
+          text.toUpperCase(),
+          style: const TextStyle(
+            color: _muted,
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1.1,
+          ),
+        ),
+      );
 }
 
-// ---------------------------------------------------------------------------
+/// Permukaan kaca: blur + gradasi putih + garis tepi.
+class TpGlass extends StatelessWidget {
+  const TpGlass({
+    super.key,
+    required this.child,
+    this.radius = 28,
+    this.blur = 18,
+    this.strength = 0,
+    this.padding = EdgeInsets.zero,
+  });
+  final Widget child;
+  final double radius;
+  final double blur;
+  final double strength;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = _cl(strength, 0, 1);
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+        child: Container(
+          padding: padding,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(radius),
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [_w(.18 + .12 * s), _w(.05 + .07 * s)],
+            ),
+            border: Border.all(color: _w(.24 + .30 * s), width: 1),
+          ),
+          child: child,
+        ),
+      ),
+    );
+  }
+}
+
+/// Tepi lensa: dispersi merah (kiri) - biru (kanan) + kilap putih di atas.
+class _RimPainter extends CustomPainter {
+  _RimPainter(this.amount, this.radius);
+  final double amount;
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final a = _cl(amount, 0, 1);
+    if (a < .01) return;
+    final rect = Offset.zero & size;
+    final rr = RRect.fromRectAndRadius(rect.deflate(1), Radius.circular(radius));
+
+    final side = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.4
+      ..shader = LinearGradient(
+        colors: [
+          Color.fromRGBO(255, 80, 80, .65 * a),
+          const Color.fromRGBO(255, 255, 255, 0),
+          const Color.fromRGBO(255, 255, 255, 0),
+          Color.fromRGBO(80, 190, 255, .70 * a),
+        ],
+        stops: const [0, .3, .7, 1],
+      ).createShader(rect);
+    canvas.drawRRect(rr, side);
+
+    final top = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.6
+      ..shader = LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.center,
+        colors: [
+          Color.fromRGBO(255, 255, 255, .75 * a),
+          const Color.fromRGBO(255, 255, 255, 0),
+        ],
+      ).createShader(rect);
+    canvas.drawRRect(rr, top);
+  }
+
+  @override
+  bool shouldRepaint(_RimPainter old) =>
+      old.amount != amount || old.radius != radius;
+}
+
+/// Efek tekan ala iOS: mengecil saat ditekan, membal saat dilepas.
+class TpPressable extends StatefulWidget {
+  const TpPressable({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.scale = .96,
+  });
+  final Widget child;
+  final VoidCallback? onTap;
+  final double scale;
+
+  @override
+  State<TpPressable> createState() => _TpPressableState();
+}
+
+class _TpPressableState extends State<TpPressable> {
+  bool _down = false;
+
+  void _set(bool v) {
+    if (_down != v) setState(() => _down = v);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (_) => _set(true),
+      onTapUp: (_) => _set(false),
+      onTapCancel: () => _set(false),
+      onTap: widget.onTap,
+      child: AnimatedScale(
+        scale: _down ? widget.scale : 1,
+        duration: Duration(milliseconds: _down ? 120 : 520),
+        curve: _down ? Curves.easeOut : Curves.elasticOut,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+/// Muncul bertahap: fade + naik pelan.
+class TpAppear extends StatelessWidget {
+  const TpAppear({super.key, required this.child, this.delay = 0});
+  final Widget child;
+  final int delay;
+
+  @override
+  Widget build(BuildContext context) {
+    final total = 700 + delay;
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(begin: 0, end: 1),
+      duration: Duration(milliseconds: total),
+      curve: Interval(delay / total, 1, curve: Curves.easeOutCubic),
+      builder: (context, v, ch) => Opacity(
+        opacity: _cl(v, 0, 1),
+        child: Transform.translate(offset: Offset(0, 30 * (1 - v)), child: ch),
+      ),
+      child: child,
+    );
+  }
+}
+
+/// Buka/tutup bagian UI dengan animasi tinggi + fade.
+class TpReveal extends StatelessWidget {
+  const TpReveal({super.key, required this.show, required this.child});
+  final bool show;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 420),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 300),
+        switchInCurve: Curves.easeOutCubic,
+        transitionBuilder: (c, a) => FadeTransition(opacity: a, child: c),
+        child: show
+            ? KeyedSubtree(key: const ValueKey('show'), child: child)
+            : const SizedBox(key: ValueKey('hide'), width: double.infinity),
+      ),
+    );
+  }
+}
+
+// ===========================================================================
+// Tombol liquid glass: bisa ditahan, mengikuti jari, membal saat dilepas
+// ===========================================================================
+
+class TpButton extends StatefulWidget {
+  const TpButton({
+    super.key,
+    required this.label,
+    required this.onTap,
+    this.icon,
+    this.busy = false,
+  });
+  final String label;
+  final VoidCallback? onTap;
+  final IconData? icon;
+  final bool busy;
+
+  @override
+  State<TpButton> createState() => _TpButtonState();
+}
+
+class _TpButtonState extends State<TpButton> with TickerProviderStateMixin {
+  late final AnimationController _p = AnimationController.unbounded(vsync: this);
+  late final AnimationController _x = AnimationController.unbounded(vsync: this);
+  late final AnimationController _y = AnimationController.unbounded(vsync: this);
+  bool _held = false;
+
+  bool get _enabled => widget.onTap != null && !widget.busy;
+
+  @override
+  void dispose() {
+    _p.dispose();
+    _x.dispose();
+    _y.dispose();
+    super.dispose();
+  }
+
+  void _onDown(PointerDownEvent e) {
+    if (!_enabled) return;
+    _held = true;
+    _springTo(_p, 1);
+    HapticFeedback.selectionClick();
+  }
+
+  void _onMove(PointerMoveEvent e) {
+    if (!_held) return;
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null) return;
+    final c = Offset(box.size.width / 2, box.size.height / 2);
+    final d = e.localPosition - c;
+    _springTo(_x, _cl(d.dx * .10, -12, 12), spring: _follow);
+    _springTo(_y, _cl(d.dy * .18, -6, 6), spring: _follow);
+  }
+
+  void _release() {
+    if (!_held) return;
+    _held = false;
+    _springTo(_p, 0);
+    _springTo(_x, 0);
+    _springTo(_y, 0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _enabled ? widget.onTap : null,
+      child: Listener(
+        onPointerDown: _onDown,
+        onPointerMove: _onMove,
+        onPointerUp: (_) => _release(),
+        onPointerCancel: (_) => _release(),
+        child: AnimatedBuilder(
+          animation: Listenable.merge([_p, _x, _y]),
+          builder: (context, _) {
+            final p = _p.value;
+            return Opacity(
+              opacity: (_enabled || widget.busy) ? 1 : .45,
+              child: Transform.translate(
+                offset: Offset(_x.value, _y.value),
+                child: Transform.scale(
+                  scale: 1 + .07 * p,
+                  child: SizedBox(
+                    height: 56,
+                    child: CustomPaint(
+                      foregroundPainter: _RimPainter(p, 28),
+                      child: TpGlass(
+                        radius: 28,
+                        strength: p,
+                        child: Center(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (widget.busy)
+                                const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              else if (widget.icon != null)
+                                Icon(widget.icon, size: 20),
+                              if (widget.busy || widget.icon != null)
+                                const SizedBox(width: 10),
+                              Text(
+                                widget.label,
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+// ===========================================================================
+// Pemilih opsi: lingkaran + bola kaca yang bisa digeser (seperti versi HTML)
+// ===========================================================================
+
+class TpChoice extends StatefulWidget {
+  const TpChoice({
+    super.key,
+    required this.labels,
+    required this.index,
+    required this.onChanged,
+  });
+  final List<String> labels;
+  final int index; // -1 = belum memilih
+  final ValueChanged<int> onChanged;
+
+  @override
+  State<TpChoice> createState() => _TpChoiceState();
+}
+
+class _TpChoiceState extends State<TpChoice> with TickerProviderStateMixin {
+  static const double _h = 58;
+  static const double _pad = 14;
+  static const double _r = 13;
+
+  late final AnimationController _kx = AnimationController.unbounded(vsync: this);
+  late final AnimationController _g = AnimationController.unbounded(vsync: this);
+  late final AnimationController _vis = AnimationController.unbounded(
+    vsync: this,
+    value: widget.index >= 0 ? 1.0 : 0.0,
+  );
+
+  double _width = 0;
+  bool _active = false;
+  bool _moved = false;
+  double _downX = 0;
+  double _downY = 0;
+  double _lastX = 0;
+
+  List<int> get _flex =>
+      [for (final l in widget.labels) (l.length * 8.5 + 40).round()];
+
+  double _center(int k) {
+    final f = _flex;
+    final sum = f.fold<int>(0, (a, b) => a + b);
+    var before = 0;
+    for (var i = 0; i < k; i++) {
+      before += f[i];
+    }
+    return _pad + (_width - 2 * _pad) * before / sum + _r;
+  }
+
+  int _nearest(double x) {
+    var best = 0;
+    var bd = double.infinity;
+    for (var k = 0; k < widget.labels.length; k++) {
+      final d = (x - _center(k)).abs();
+      if (d < bd) {
+        bd = d;
+        best = k;
+      }
+    }
+    return best;
+  }
+
+  @override
+  void dispose() {
+    _kx.dispose();
+    _g.dispose();
+    _vis.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(TpChoice old) {
+    super.didUpdateWidget(old);
+    if (_active || old.index == widget.index) return;
+    if (widget.index >= 0) {
+      _springTo(_vis, 1);
+      _springTo(_kx, _center(widget.index));
+    } else {
+      _springTo(_vis, 0);
+    }
+  }
+
+  void _down(PointerDownEvent e) {
+    _active = true;
+    _moved = false;
+    _downX = e.localPosition.dx;
+    _lastX = _downX;
+    _downY = e.position.dy;
+    final k = _nearest(_downX);
+    if (_vis.value < .05) _kx.value = _center(k);
+    _springTo(_vis, 1);
+    _springTo(_g, 1);
+    _springTo(_kx, _center(k));
+    HapticFeedback.selectionClick();
+  }
+
+  void _move(PointerMoveEvent e) {
+    if (!_active) return;
+    final x = e.localPosition.dx;
+    _lastX = x;
+    if ((x - _downX).abs() > 6) _moved = true;
+    _springTo(
+      _kx,
+      _cl(x, _center(0), _center(widget.labels.length - 1)),
+      spring: _follow,
+    );
+  }
+
+  void _up(PointerUpEvent e) {
+    if (!_active) return;
+    _active = false;
+    final scrolled = (e.position.dy - _downY).abs() > 14 && !_moved;
+    if (scrolled) {
+      _revert();
+      return;
+    }
+    final k = _nearest(_lastX);
+    _springTo(_kx, _center(k));
+    _springTo(_g, 0);
+    if (k != widget.index) {
+      HapticFeedback.lightImpact();
+      widget.onChanged(k);
+    }
+  }
+
+  void _revert() {
+    _active = false;
+    _springTo(_g, 0);
+    if (widget.index >= 0) {
+      _springTo(_kx, _center(widget.index));
+    } else {
+      _springTo(_vis, 0);
+    }
+  }
+
+  Widget _ring() => Container(
+        width: 2 * _r,
+        height: 2 * _r,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: _w(.10),
+          border: Border.all(color: _w(.35), width: 1.5),
+        ),
+      );
+
+  Widget _knob(double h) {
+    final g = _cl(_g.value, -0.1, 1.15);
+    final gg = _cl(g, 0, 1);
+    final vis = _cl(_vis.value, 0, 1.1);
+    var s = (1 + .78 * g) * vis;
+    if (s < .001) s = .001;
+    return Align(
+      alignment: Alignment.topLeft,
+      child: Transform.translate(
+        offset: Offset(_kx.value - _r, (h - 2 * _r) / 2),
+        child: SizedBox(
+          width: 2 * _r,
+          height: 2 * _r,
+          child: Transform.scale(
+            scale: s,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                ClipOval(
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(
+                      sigmaX: .001 + 4 * gg,
+                      sigmaY: .001 + 4 * gg,
+                    ),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: _w(.10 + .12 * gg),
+                        border: Border.all(color: _w(.55), width: 1.5),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned.fill(
+                  child: CustomPaint(painter: _RimPainter(gg, _r)),
+                ),
+                Container(
+                  width: 11,
+                  height: 11,
+                  decoration: const BoxDecoration(
+                    color: Colors.white,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final flex = _flex;
+    return Listener(
+      onPointerDown: _down,
+      onPointerMove: _move,
+      onPointerUp: _up,
+      onPointerCancel: (_) => _revert(),
+      child: Container(
+        height: _h,
+        decoration: BoxDecoration(
+          color: _w(.05),
+          borderRadius: BorderRadius.circular(_h / 2),
+          border: Border.all(color: _w(.12)),
+        ),
+        child: LayoutBuilder(
+          builder: (context, cons) {
+            if (_width != cons.maxWidth) {
+              _width = cons.maxWidth;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted && !_active) {
+                  _kx.value = _center(widget.index < 0 ? 0 : widget.index);
+                }
+              });
+            }
+            return Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: _pad),
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < widget.labels.length; i++)
+                        Expanded(
+                          flex: flex[i],
+                          child: Row(
+                            children: [
+                              _ring(),
+                              const SizedBox(width: 9),
+                              Flexible(
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(
+                                    widget.labels[i],
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      fontSize: 15.5,
+                                      fontWeight: i == widget.index
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      color: i == widget.index
+                                          ? Colors.white
+                                          : _muted,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: AnimatedBuilder(
+                      animation: Listenable.merge([_kx, _g, _vis]),
+                      builder: (context, _) => _knob(cons.maxHeight),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+// ===========================================================================
+// Api beranda (digambar sendiri, ringan)
+// ===========================================================================
+
+class TpFlame extends StatefulWidget {
+  const TpFlame({super.key, this.size = 48});
+  final double size;
+
+  @override
+  State<TpFlame> createState() => _TpFlameState();
+}
+
+class _TpFlameState extends State<TpFlame>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1800),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: widget.size,
+      height: widget.size * 1.15,
+      child: RepaintBoundary(
+        child: CustomPaint(painter: _FlamePainter(_c)),
+      ),
+    );
+  }
+}
+
+class _FlamePainter extends CustomPainter {
+  _FlamePainter(this.c) : super(repaint: c);
+  final Animation<double> c;
+
+  static const double _tau = math.pi * 2;
+
+  void _layer(Canvas canvas, Size s, double t, double scale, double phase,
+      List<Color> cols) {
+    final w = s.width;
+    final h = s.height;
+    final sway = math.sin(t * _tau + phase) * w * .045;
+    final flick = 1 + .06 * math.sin(t * _tau * 3 + phase * 1.7);
+    final cx = w / 2;
+    final baseY = h * .98;
+    final fh = h * .92 * scale * flick;
+    final hw = w * .30 * scale;
+    final tipX = cx + sway * 2.2;
+    final tipY = baseY - fh;
+
+    final path = Path()
+      ..moveTo(cx, baseY)
+      ..cubicTo(cx - hw * 1.7, baseY - fh * .02, cx - hw * .9 + sway,
+          baseY - fh * .62, tipX, tipY)
+      ..cubicTo(cx + hw * .9 + sway, baseY - fh * .62, cx + hw * 1.7,
+          baseY - fh * .02, cx, baseY)
+      ..close();
+
+    final paint = Paint()
+      ..shader = LinearGradient(
+        begin: Alignment.bottomCenter,
+        end: Alignment.topCenter,
+        colors: cols,
+      ).createShader(Rect.fromLTWH(0, tipY, w, fh));
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final t = c.value;
+    final w = size.width;
+    final h = size.height;
+
+    // cahaya lembut di belakang api
+    canvas.drawCircle(
+      Offset(w / 2, h * .70),
+      w * .40,
+      Paint()
+        ..color = kMonoFlame
+            ? const Color.fromRGBO(255, 255, 255, .16)
+            : const Color.fromRGBO(255, 120, 20, .22)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12),
+    );
+
+    if (kMonoFlame) {
+      _layer(canvas, size, t, 1.0, 0.0, const [
+        Color.fromRGBO(255, 255, 255, .20),
+        Color.fromRGBO(255, 255, 255, .55),
+      ]);
+      _layer(canvas, size, t, .68, 1.3, const [
+        Color.fromRGBO(255, 255, 255, .45),
+        Color.fromRGBO(255, 255, 255, .85),
+      ]);
+      _layer(canvas, size, t, .38, 2.6, const [
+        Color.fromRGBO(255, 255, 255, .85),
+        Color.fromRGBO(255, 255, 255, 1),
+      ]);
+    } else {
+      _layer(canvas, size, t, 1.0, 0.0,
+          const [Color(0xFFFF3D00), Color(0xFFFF8A00)]);
+      _layer(canvas, size, t, .68, 1.3,
+          const [Color(0xFFFF8F00), Color(0xFFFFC107)]);
+      _layer(canvas, size, t, .38, 2.6,
+          const [Color(0xFFFFD54F), Color(0xFFFFF8E1)]);
+    }
+
+    // percikan kecil naik
+    final ember = Paint();
+    for (var i = 0; i < 5; i++) {
+      final pt = (t + i * .2) % 1;
+      final x = w / 2 + math.sin(t * _tau + i * 1.9) * w * .22 * pt;
+      final y = h * .72 - pt * h * .78;
+      final a = (1 - pt) * .8;
+      ember.color = kMonoFlame
+          ? Color.fromRGBO(255, 255, 255, a)
+          : Color.fromRGBO(255, 190, 70, a);
+      canvas.drawCircle(Offset(x, y), (1 - pt) * w * .03 + .6, ember);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_FlamePainter old) => false;
+}
+
+// ===========================================================================
+// Pil unduhan terakhir (kaca) di atas navbar
+// ===========================================================================
+
+class TpPill extends StatelessWidget {
+  const TpPill({super.key, required this.name});
+  final String name;
+
+  @override
+  Widget build(BuildContext context) {
+    return TpGlass(
+      radius: 30,
+      blur: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+      child: Row(
+        children: [
+          const Icon(Icons.download_done_rounded),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                const Text(
+                  'Selesai diunduh',
+                  style: TextStyle(color: Color(0xFFC9CBD2), fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ===========================================================================
 // Halaman
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key, required this.history, required this.onSaved});
@@ -193,122 +1075,186 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  final _ttKey = GlobalKey();
+  final _ttKey = GlobalKey<_TikTokCardState>();
 
-  void _openTikTok() {
-    final c = _ttKey.currentContext;
-    if (c != null) {
-      Scrollable.ensureVisible(c,
-          alignment: .15, duration: const Duration(milliseconds: 450));
-    }
+  void openTikTok() {
+    _ttKey.currentState?.expand();
+    Future.delayed(const Duration(milliseconds: 160), () {
+      final c = _ttKey.currentContext;
+      if (mounted && c != null) {
+        Scrollable.ensureVisible(
+          c,
+          alignment: .12,
+          duration: const Duration(milliseconds: 500),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
+  }
+
+  Widget _tiles() {
+    return Column(
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: _ToolTile(
+                icon: Icons.music_note_rounded,
+                label: 'TikTok',
+                onTap: openTikTok,
+              ),
+            ),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: _ToolTile(
+                icon: Icons.camera_alt_rounded,
+                label: 'Instagram',
+                soon: true,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        const Row(
+          children: [
+            Expanded(
+              child: _ToolTile(
+                icon: Icons.play_arrow_rounded,
+                label: 'YouTube',
+                soon: true,
+              ),
+            ),
+            SizedBox(width: 10),
+            Expanded(
+              child: _ToolTile(
+                icon: Icons.image_rounded,
+                label: 'Edit Gambar',
+                soon: true,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final count = widget.history.length;
     return ListView(
+      primary: false,
       padding: _pagePadding(context),
       children: [
-        _Title(_greeting()),
-        // Grid 2 kolom ala beranda musik
-        GridView.count(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          crossAxisCount: 2,
-          mainAxisSpacing: 10,
-          crossAxisSpacing: 10,
-          childAspectRatio: 2.9,
-          children: [
-            _ToolTile(
-                icon: Icons.music_note_rounded,
-                color: const Color(0xFFFF4D6D),
-                label: 'TikTok',
-                onTap: _openTikTok),
-            const _ToolTile(
-                icon: Icons.camera_alt_rounded,
-                color: Color(0xFFB45CFF),
-                label: 'Instagram',
-                soon: true),
-            const _ToolTile(
-                icon: Icons.play_arrow_rounded,
-                color: Color(0xFFFF3B30),
-                label: 'YouTube',
-                soon: true),
-            const _ToolTile(
-                icon: Icons.image_rounded,
-                color: Color(0xFF30C0C8),
-                label: 'Edit Gambar',
-                soon: true),
-          ],
-        ),
+        TpAppear(child: _Title(_greeting())),
+        TpAppear(delay: 70, child: _tiles()),
         const SizedBox(height: 14),
-        _Card(
-          child: Row(
+        TpAppear(
+          delay: 140,
+          child: _Card(
+            child: Row(
+              children: [
+                const TpFlame(size: 46),
+                const SizedBox(width: 16),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 380),
+                      transitionBuilder: (c, a) => FadeTransition(
+                        opacity: a,
+                        child: SlideTransition(
+                          position: Tween<Offset>(
+                            begin: const Offset(0, .4),
+                            end: Offset.zero,
+                          ).animate(a),
+                          child: c,
+                        ),
+                      ),
+                      child: Text(
+                        '$count unduhan hari ini',
+                        key: ValueKey(count),
+                        style: const TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const Text('Percikan', style: TextStyle(color: _muted)),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const TpAppear(
+          delay: 210,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(4, 14, 0, 12),
+            child: Text(
+              'Downloader',
+              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+            ),
+          ),
+        ),
+        TpAppear(
+          delay: 280,
+          child: TikTokCard(key: _ttKey, onSaved: widget.onSaved),
+        ),
+        TpReveal(
+          show: widget.history.isNotEmpty,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('🔥', style: TextStyle(fontSize: 44)),
-              const SizedBox(width: 14),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '$count unduhan hari ini',
-                    style: const TextStyle(
-                        fontSize: 18, fontWeight: FontWeight.w700),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(4, 14, 0, 12),
+                child: Text(
+                  'Lanjutkan',
+                  style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+                ),
+              ),
+              SizedBox(
+                height: 140,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: widget.history.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 12),
+                  itemBuilder: (_, i) => TpPressable(
+                    child: Container(
+                      width: 130,
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(26),
+                        border: Border.all(color: _w(.08)),
+                        gradient: LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            _w(.16 - (i % 3) * .035),
+                            const Color(0xE60E0F12),
+                          ],
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Icon(Icons.check_circle_rounded, size: 28),
+                          Text(
+                            widget.history[i],
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                  const Text('Percikan', style: TextStyle(color: _muted)),
-                ],
+                ),
               ),
             ],
           ),
         ),
-        const Padding(
-          padding: EdgeInsets.fromLTRB(4, 14, 0, 12),
-          child: Text('Downloader',
-              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800)),
-        ),
-        TikTokCard(key: _ttKey, onSaved: widget.onSaved),
-        if (widget.history.isNotEmpty) ...[
-          const Padding(
-            padding: EdgeInsets.fromLTRB(4, 14, 0, 12),
-            child: Text('Lanjutkan',
-                style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800)),
-          ),
-          SizedBox(
-            height: 150,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: widget.history.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 12),
-              itemBuilder: (_, i) => Container(
-                width: 130,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(26),
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      HSLColor.fromAHSL(1, (i * 57.0 + 260) % 360, .6, .38)
-                          .toColor(),
-                      const Color(0xFF14161C),
-                    ],
-                  ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Icon(Icons.check_circle_rounded, size: 28),
-                    Text(widget.history[i],
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.w700)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
       ],
     );
   }
@@ -317,13 +1263,11 @@ class _HomePageState extends State<HomePage> {
 class _ToolTile extends StatelessWidget {
   const _ToolTile({
     required this.icon,
-    required this.color,
     required this.label,
     this.onTap,
     this.soon = false,
   });
   final IconData icon;
-  final Color color;
   final String label;
   final VoidCallback? onTap;
   final bool soon;
@@ -331,69 +1275,44 @@ class _ToolTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Opacity(
-      opacity: soon ? .55 : 1,
-      child: Material(
-        color: _cardColor,
-        borderRadius: BorderRadius.circular(22),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: soon ? null : onTap,
-          child: Row(
-            children: [
-              Container(
-                width: 56,
-                color: color.withAlpha(60),
-                alignment: Alignment.center,
-                child: Icon(icon, color: color, size: 28),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 16, fontWeight: FontWeight.w700)),
-              ),
-            ],
+      opacity: soon ? .5 : 1,
+      child: TpPressable(
+        onTap: soon ? null : onTap,
+        child: Container(
+          height: 64,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: _w(.07)),
           ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Pil kecil di atas navbar, mirip mini-player: menampilkan unduhan terakhir.
-class _MiniPill extends StatelessWidget {
-  const _MiniPill({required this.name});
-  final String name;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      decoration: BoxDecoration(
-        color: const Color(0xCC1E2026),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: Colors.white24),
-      ),
-      child: Row(
-        children: [
-          const Icon(Icons.download_done_rounded),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w700)),
-                const Text('Selesai diunduh',
-                    style: TextStyle(color: _muted, fontSize: 12)),
-              ],
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(21),
+            child: Container(
+              color: _cardColor,
+              child: Row(
+                children: [
+                  Container(
+                    width: 56,
+                    color: _w(.08),
+                    alignment: Alignment.center,
+                    child: Icon(icon, size: 28),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
-        ],
+        ),
       ),
     );
   }
@@ -416,34 +1335,39 @@ class _SearchPageState extends State<SearchPage> {
     final hit = q.isNotEmpty && 'tiktok downloader video musik'.contains(q);
 
     return ListView(
+      primary: false,
       padding: _pagePadding(context),
       children: [
-        const _Title('Cari'),
-        TextField(
-          onChanged: (v) => setState(() => _q = v),
-          decoration: InputDecoration(
-            hintText: 'Cari tools...',
-            prefixIcon: const Icon(Icons.search_rounded),
-            filled: true,
-            fillColor: _cardColor,
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(24),
-              borderSide: BorderSide.none,
-            ),
+        const TpAppear(child: _Title('Cari')),
+        TpAppear(
+          delay: 70,
+          child: TextField(
+            onChanged: (v) => setState(() => _q = v),
+            decoration: _fieldDeco('Cari tools...', icon: Icons.search_rounded),
           ),
         ),
         const SizedBox(height: 14),
-        if (hit)
-          _Card(
-            padding: EdgeInsets.zero,
-            child: ListTile(
-              leading: const Icon(Icons.music_note_rounded),
-              title: const Text('TikTok Downloader'),
-              onTap: widget.onOpenTikTok,
+        TpReveal(
+          show: hit,
+          child: TpPressable(
+            onTap: widget.onOpenTikTok,
+            child: const _Card(
+              padding: EdgeInsets.zero,
+              child: ListTile(
+                leading: Icon(Icons.music_note_rounded),
+                title: Text('TikTok Downloader'),
+                subtitle: Text('Video, musik, cover + musik'),
+              ),
             ),
-          )
-        else if (q.isNotEmpty)
-          const Text('Tidak ditemukan.', style: TextStyle(color: _muted)),
+          ),
+        ),
+        TpReveal(
+          show: q.isNotEmpty && !hit,
+          child: const Text(
+            'Tidak ditemukan.',
+            style: TextStyle(color: _muted),
+          ),
+        ),
       ],
     );
   }
@@ -456,28 +1380,40 @@ class LibraryPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListView(
+      primary: false,
       padding: _pagePadding(context),
       children: [
-        const _Title('Pustaka'),
-        const Padding(
-          padding: EdgeInsets.only(bottom: 12),
-          child: Text('Riwayat unduhan sesi ini',
-              style: TextStyle(color: _muted)),
+        const TpAppear(child: _Title('Pustaka')),
+        const TpAppear(
+          delay: 60,
+          child: Padding(
+            padding: EdgeInsets.only(bottom: 12),
+            child: Text(
+              'Tersimpan di Download/Toolpack',
+              style: TextStyle(color: _muted),
+            ),
+          ),
         ),
-        _Card(
-          padding: EdgeInsets.zero,
-          child: history.isEmpty
-              ? const ListTile(title: Text('Belum ada unduhan.'))
-              : Column(
-                  children: [
-                    for (final h in history)
-                      ListTile(
-                        leading: const Icon(Icons.check_circle_rounded),
-                        title: Text(h),
-                      ),
-                  ],
+        if (history.isEmpty)
+          const TpAppear(
+            delay: 120,
+            child: _Card(
+              padding: EdgeInsets.zero,
+              child: ListTile(title: Text('Belum ada unduhan.')),
+            ),
+          )
+        else
+          for (var i = 0; i < history.length; i++)
+            TpAppear(
+              delay: 60 + i * 50,
+              child: _Card(
+                padding: EdgeInsets.zero,
+                child: ListTile(
+                  leading: const Icon(Icons.check_circle_rounded),
+                  title: Text(history[i]),
                 ),
-        ),
+              ),
+            ),
       ],
     );
   }
@@ -489,22 +1425,29 @@ class MePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListView(
+      primary: false,
       padding: _pagePadding(context),
       children: const [
-        _Title('Kamu'),
-        _Card(
-          padding: EdgeInsets.zero,
-          child: Column(
-            children: [
-              ListTile(
-                title: Text('Toolbox v1.1 (Flutter native)'),
-                subtitle: Text('Tanpa WebView, tanpa HTML. UI digambar Flutter.'),
-              ),
-              ListTile(
-                title: Text('Geser navbar untuk pindah menu'),
-                subtitle: Text('Scroll turun: navbar mengecil. Tap untuk membesar.'),
-              ),
-            ],
+        TpAppear(child: _Title('Kamu')),
+        TpAppear(
+          delay: 70,
+          child: _Card(
+            padding: EdgeInsets.zero,
+            child: Column(
+              children: [
+                ListTile(
+                  title: Text('Toolbox v1.2 (Flutter native)'),
+                  subtitle:
+                      Text('Tanpa WebView, tanpa HTML. UI digambar Flutter.'),
+                ),
+                ListTile(
+                  title: Text('Geser navbar untuk pindah menu'),
+                  subtitle: Text(
+                    'Scroll turun: navbar mengecil. Tap untuk membesar.',
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ],
@@ -512,9 +1455,9 @@ class MePage extends StatelessWidget {
   }
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // TikTok downloader (API tikwm, sama seperti versi HTML)
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
 class TikTokCard extends StatefulWidget {
   const TikTokCard({super.key, required this.onSaved});
@@ -525,16 +1468,36 @@ class TikTokCard extends StatefulWidget {
 }
 
 class _TikTokCardState extends State<TikTokCard> {
+  static const _ch = MethodChannel('toolpack/save');
+
   final _url = TextEditingController();
-  Map<String, dynamic>? _d;
-  bool _busy = false;
+  final _wmText = TextEditingController();
+
+  bool _open = false;
+  bool _checking = false;
+  bool _downloading = false;
+  double? _progress;
   String _status = '';
-  int _mode = 0; // 0 = video, 1 = musik
-  int _wm = 0; // 0 = tanpa watermark, 1 = dengan watermark
+  Map<String, dynamic>? _d;
+  int _mode = -1; // 0 video, 1 musik, 2 cover + musik
+  int _wm = -1; // 0 tanpa, 1 TikTok, 2 custom
+
+  bool get _busy => _checking || _downloading;
+
+  bool get _canDownload {
+    if (_d == null) return false;
+    if (_mode == 1 || _mode == 2) return true;
+    return _mode == 0 && (_wm == 0 || _wm == 1);
+  }
+
+  void expand() {
+    if (!_open) setState(() => _open = true);
+  }
 
   @override
   void dispose() {
     _url.dispose();
+    _wmText.dispose();
     super.dispose();
   }
 
@@ -544,15 +1507,19 @@ class _TikTokCardState extends State<TikTokCard> {
   }
 
   Future<void> _check() async {
+    FocusScope.of(context).unfocus();
     final u = _url.text.trim();
     if (u.isEmpty) {
       setState(() => _status = 'Masukkan link dulu.');
       return;
     }
     setState(() {
-      _busy = true;
+      _checking = true;
+      _progress = null;
       _status = 'Mengambil data...';
       _d = null;
+      _mode = -1;
+      _wm = -1;
     });
     try {
       final r = await http
@@ -563,151 +1530,325 @@ class _TikTokCardState extends State<TikTokCard> {
       if (j['code'] != 0) {
         throw Exception((j['msg'] ?? 'Link tidak valid').toString());
       }
+      if (!mounted) return;
       setState(() {
         _d = j['data'] as Map<String, dynamic>;
         _status = '';
       });
     } catch (e) {
-      setState(() => _status = 'Gagal: $e');
+      if (mounted) setState(() => _status = 'Gagal: $e');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _checking = false);
     }
   }
 
   Future<File> _fetchTo(String url, String name) async {
-    final res =
-        await http.get(Uri.parse(url)).timeout(const Duration(minutes: 3));
-    if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
-    final dir = await getTemporaryDirectory();
-    final f = File('${dir.path}/$name');
-    await f.writeAsBytes(res.bodyBytes);
-    return f;
+    if (url.isEmpty) throw Exception('Link media kosong');
+    final client = http.Client();
+    try {
+      final res = await client
+          .send(http.Request('GET', Uri.parse(url)))
+          .timeout(const Duration(seconds: 30));
+      if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+      final dir = await getTemporaryDirectory();
+      final f = File('${dir.path}/$name');
+      final sink = f.openWrite();
+      final total = res.contentLength ?? 0;
+      var got = 0;
+      await for (final chunk in res.stream) {
+        sink.add(chunk);
+        got += chunk.length;
+        if (total > 0 && mounted) {
+          final p = got / total;
+          if ((p - (_progress ?? 0)).abs() >= .01) {
+            setState(() => _progress = p);
+          }
+        }
+      }
+      await sink.close();
+      return f;
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<void> _save(File f, String sub, String name, String mime) async {
+    await _ch.invokeMethod<String>('save', {
+      'path': f.path,
+      'sub': sub,
+      'name': name,
+      'mime': mime,
+    });
   }
 
   Future<void> _download() async {
     final d = _d;
-    if (d == null) return;
+    if (d == null || !_canDownload) return;
     final id = (d['id'] ?? DateTime.now().millisecondsSinceEpoch).toString();
-    setState(() => _busy = true);
+    setState(() {
+      _downloading = true;
+      _progress = 0;
+      _status = 'Mengunduh...';
+    });
     try {
-      if (_mode == 1) {
-        // Musik: buka lewat browser, browser yang menyimpannya ke Download.
-        setState(() => _status = 'Membuka musik...');
-        final ok = await launchUrl(Uri.parse(_abs(d['music'])),
-            mode: LaunchMode.externalApplication);
-        if (!ok) throw Exception('Tidak bisa membuka link musik');
-        widget.onSaved('tiktok-$id.mp3');
-        setState(() => _status = 'Musik dibuka di browser ✓');
+      String folder;
+      if (_mode == 0) {
+        final wm = _wm == 1;
+        final src = wm ? _abs(d['wmplay']) : _abs(d['hdplay'] ?? d['play']);
+        final name = wm ? 'tiktok-wm-$id.mp4' : 'tiktok-$id.mp4';
+        folder = 'Toolpack/TikTok/Video';
+        final f = await _fetchTo(src, name);
+        await _save(f, folder, name, 'video/mp4');
+        widget.onSaved('TikTok/Video/$name');
+      } else if (_mode == 1) {
+        final name = 'tiktok-$id.mp3';
+        folder = 'Toolpack/TikTok/Musik';
+        final f = await _fetchTo(_abs(d['music']), name);
+        await _save(f, folder, name, 'audio/mpeg');
+        widget.onSaved('TikTok/Musik/$name');
       } else {
-        setState(() => _status = 'Mengunduh video...');
-        final src =
-            _wm == 1 ? _abs(d['wmplay']) : _abs(d['hdplay'] ?? d['play']);
-        final f = await _fetchTo(src, 'tiktok-$id.mp4');
-        if (!await Gal.hasAccess()) await Gal.requestAccess();
-        await Gal.putVideo(f.path);
-        widget.onSaved('tiktok-$id.mp4');
-        setState(() => _status = 'Tersimpan di Galeri ✓');
+        folder = 'Toolpack/TikTok/Cover-Musik';
+        final cName = 'tiktok-$id-cover.jpg';
+        final mName = 'tiktok-$id.mp3';
+        final c = await _fetchTo(_abs(d['cover']), cName);
+        await _save(c, folder, cName, 'image/jpeg');
+        _progress = 0;
+        final m = await _fetchTo(_abs(d['music']), mName);
+        await _save(m, folder, mName, 'audio/mpeg');
+        widget.onSaved('TikTok/Cover-Musik/$mName');
       }
+      if (mounted) setState(() => _status = 'Selesai ✓ Download/$folder');
     } catch (e) {
-      setState(() => _status = 'Gagal: $e');
+      if (mounted) setState(() => _status = 'Gagal: $e');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _downloading = false;
+          _progress = null;
+        });
+      }
     }
+  }
+
+  Widget _header() {
+    return TpPressable(
+      onTap: () => setState(() => _open = !_open),
+      scale: .98,
+      child: Row(
+        children: [
+          Container(
+            width: 58,
+            height: 58,
+            decoration: BoxDecoration(
+              color: _w(.08),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: _w(.10)),
+            ),
+            child: const Icon(Icons.music_note_rounded, size: 28),
+          ),
+          const SizedBox(width: 16),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'TikTok Downloader',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                ),
+                Text(
+                  'Video, musik, cover + musik',
+                  style: TextStyle(color: _muted),
+                ),
+              ],
+            ),
+          ),
+          AnimatedRotation(
+            turns: _open ? .5 : 0,
+            duration: const Duration(milliseconds: 420),
+            curve: Curves.easeOutCubic,
+            child: const Icon(Icons.keyboard_arrow_down_rounded, size: 30),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _body() {
+    final d = _d;
+    final author =
+        (d?['author'] as Map<String, dynamic>?)?['unique_id'] ?? '';
+    final title = (d?['title'] ?? '(tanpa judul)').toString();
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _url,
+            enabled: !_busy,
+            keyboardType: TextInputType.url,
+            decoration: _fieldDeco('Tempel link TikTok di sini'),
+          ),
+          const SizedBox(height: 14),
+          TpButton(
+            label: 'Cek Link',
+            busy: _checking,
+            onTap: _busy ? null : _check,
+          ),
+          TpReveal(
+            show: _busy && _progress != null,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 14),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: LinearProgressIndicator(value: _progress, minHeight: 4),
+              ),
+            ),
+          ),
+          TpReveal(
+            show: _status.isNotEmpty,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 12, left: 4),
+              child: Text(_status, style: const TextStyle(color: _muted)),
+            ),
+          ),
+          TpReveal(
+            show: d != null,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const SizedBox(height: 18),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(18),
+                      child: SizedBox(
+                        width: 86,
+                        height: 115,
+                        child: d == null
+                            ? const SizedBox()
+                            : Image.network(
+                                _abs(d['cover']),
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) =>
+                                    Container(color: _w(.08)),
+                              ),
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Text(
+                        '$title — @$author',
+                        maxLines: 5,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFFC9CBD2),
+                          fontSize: 15,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                TpChoice(
+                  labels: const ['Video', 'Musik', 'Cover + Musik'],
+                  index: _mode,
+                  onChanged: (i) => setState(() {
+                    _mode = i;
+                    if (i != 0) _wm = -1;
+                  }),
+                ),
+                TpReveal(
+                  show: _mode == 0,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const _Caption('Opsi video · watermark'),
+                      TpChoice(
+                        labels: const ['Tanpa', 'TikTok', 'Custom'],
+                        index: _wm,
+                        onChanged: (i) => setState(() => _wm = i),
+                      ),
+                      TpReveal(
+                        show: _wm == 2,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              TextField(
+                                controller: _wmText,
+                                decoration:
+                                    _fieldDeco('Teks watermark custom'),
+                              ),
+                              const Padding(
+                                padding: EdgeInsets.fromLTRB(6, 8, 0, 0),
+                                child: Text(
+                                  'Watermark custom butuh FFmpeg, belum tersedia di versi ini.',
+                                  style:
+                                      TextStyle(color: _muted, fontSize: 12.5),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                TpReveal(
+                  show: _mode == 2,
+                  child: const Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _Caption('Opsi cover'),
+                      Padding(
+                        padding: EdgeInsets.only(left: 6),
+                        child: Text(
+                          'Cover asli dan musik disimpan sebagai dua file di folder yang sama.',
+                          style: TextStyle(color: _muted, fontSize: 13),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                TpReveal(
+                  show: _canDownload,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 18),
+                    child: TpButton(
+                      label: 'Download',
+                      icon: Icons.download_rounded,
+                      busy: _downloading,
+                      onTap: _busy ? null : _download,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final d = _d;
-    final author = (d?['author'] as Map<String, dynamic>?)?['unique_id'] ?? '';
-
     return _Card(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const Row(
-            children: [
-              Icon(Icons.music_note_rounded, size: 28),
-              SizedBox(width: 12),
-              Expanded(
-                child: Text('TikTok Downloader',
-                    style:
-                        TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _url,
-            enabled: !_busy,
-            decoration: InputDecoration(
-              hintText: 'Tempel link TikTok di sini',
-              filled: true,
-              fillColor: const Color(0xFF1F2229),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(18),
-                borderSide: BorderSide.none,
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          FilledButton(
-            onPressed: _busy ? null : _check,
-            child: const Text('Cek Link'),
-          ),
-          if (_busy) ...[
-            const SizedBox(height: 12),
-            const LinearProgressIndicator(),
+      child: AnimatedSize(
+        duration: const Duration(milliseconds: 480),
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.topCenter,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _header(),
+            if (_open) _body(),
           ],
-          if (_status.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Text(_status, style: const TextStyle(color: _muted)),
-          ],
-          if (d != null) ...[
-            const SizedBox(height: 14),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(18),
-              child: Image.network(
-                _abs(d['cover']),
-                height: 180,
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => const SizedBox(height: 60),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              '${(d['title'] ?? '(tanpa judul)')} — @$author',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: _muted),
-            ),
-            const SizedBox(height: 14),
-            SegmentedButton<int>(
-              segments: const [
-                ButtonSegment(value: 0, label: Text('Video')),
-                ButtonSegment(value: 1, label: Text('Musik')),
-              ],
-              selected: {_mode},
-              onSelectionChanged: (v) => setState(() => _mode = v.first),
-            ),
-            if (_mode == 0) ...[
-              const SizedBox(height: 10),
-              SegmentedButton<int>(
-                segments: const [
-                  ButtonSegment(value: 0, label: Text('Tanpa watermark')),
-                  ButtonSegment(value: 1, label: Text('Watermark')),
-                ],
-                selected: {_wm},
-                onSelectionChanged: (v) => setState(() => _wm = v.first),
-              ),
-            ],
-            const SizedBox(height: 14),
-            FilledButton.icon(
-              onPressed: _busy ? null : _download,
-              icon: const Icon(Icons.download_rounded),
-              label: const Text('Download'),
-            ),
-          ],
-        ],
+        ),
       ),
     );
   }

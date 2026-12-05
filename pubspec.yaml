@@ -1,7 +1,7 @@
 name: toolbox_app
 description: Toolbox - downloader dengan navbar liquid glass.
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.2.0+3
 
 environment:
   sdk: ^3.5.0
@@ -11,9 +11,8 @@ dependencies:
     sdk: flutter
   liquid_glass_widgets: ^1.17.5
   http: ^1.2.2
-  gal: ^2.3.0
   path_provider: ^2.1.4
-  url_launcher: ^6.3.0
+  cupertino_icons: ^1.0.8
 
 flutter:
   uses-material-design: true

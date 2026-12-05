@@ -1,27 +1,23 @@
 # Toolbox (Flutter, Android)
 
-Versi aplikasi Android dari toolbox_v3.html, memakai paket `liquid_glass_widgets`
-(GlassScaffold + GlassTabBar.minimizable) untuk navbar liquid glass asli.
+Aplikasi native (tanpa WebView / HTML). Navbar memakai paket liquid_glass_widgets,
+tombol dan pemilih opsi memakai widget kaca buatan sendiri.
 
-## Cara 1: build di komputer
-1. Pasang Flutter >= 3.41 (https://docs.flutter.dev/get-started/install)
-2. Di folder ini jalankan:
-       flutter create --platforms=android --org com.toolbox --project-name toolbox_app .
-3. Buka android/app/src/main/AndroidManifest.xml, tambahkan di dalam <manifest>,
-   tepat sebelum <application>:
-       <uses-permission android:name="android.permission.INTERNET"/>
-       <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
-4. flutter pub get
-5. HP tersambung (USB debugging):  flutter run --release
-   Atau bikin APK:                 flutter build apk --release
-   Hasil: build/app/outputs/flutter-apk/app-release.apk
+## File yang harus ada di repo
+- lib/main.dart
+- pubspec.yaml
+- assets/wallpaper.jpg
+- android_patch/MainActivity.kt   (kode simpan ke Download/Toolpack)
+- .github/workflows/build.yml
 
-## Cara 2: tanpa komputer, build di GitHub
-1. Buat repo di github.com, upload SEMUA isi folder ini (termasuk .github/workflows/build.yml).
-2. Buka tab Actions > "Build APK" > Run workflow.
-3. Tunggu selesai, unduh artifact "toolbox-apk", ekstrak, lalu install app-release.apk di HP.
+## Build di GitHub
+Actions > Build APK > Run workflow. Unduh artifact "toolbox-apk".
 
-## Catatan
-- Video disimpan ke Galeri. Musik dibuka di browser, browser yang mengunduhnya.
-- Watermark custom dan video cover+musik dari versi HTML belum dipindah
-  (butuh FFmpeg di Android).
+## Lokasi hasil unduhan
+Download/Toolpack/TikTok/Video
+Download/Toolpack/TikTok/Musik
+Download/Toolpack/TikTok/Cover-Musik   (cover.jpg + mp3, dua file terpisah)
+
+## Belum ada
+Watermark custom dan penggabungan cover + musik jadi video (butuh FFmpeg).
+Api beranda: ubah kMonoFlame di main.dart menjadi false untuk api oranye.

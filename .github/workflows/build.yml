@@ -19,15 +19,19 @@ jobs:
       - name: Pastikan file project lengkap
         run: |
           test -f lib/main.dart || (echo "lib/main.dart HILANG" && ls -R && exit 1)
+          test -f android_patch/MainActivity.kt || (echo "android_patch/MainActivity.kt HILANG" && ls -R && exit 1)
           grep -q liquid_glass_widgets pubspec.yaml || (echo "pubspec.yaml salah" && exit 1)
           grep -q "Flutter native" lib/main.dart || (echo "main.dart bukan versi terbaru" && exit 1)
       - name: Buat folder android
         run: flutter create --platforms=android --org com.toolbox --project-name toolbox_app .
-      - name: Izin internet dan simpan galeri
+      - name: Izin internet, nama app, kode simpan ke Download
         run: |
           M=android/app/src/main/AndroidManifest.xml
-          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>\n    <application#' $M
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' $M
           sed -i 's#android:label="[^"]*"#android:label="Toolbox"#' $M
+          D=android/app/src/main/kotlin/com/toolbox/toolbox_app
+          mkdir -p $D
+          cp android_patch/MainActivity.kt $D/MainActivity.kt
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
