@@ -681,17 +681,23 @@ class _TikTokCardState extends State<TikTokCard> {
               style: const TextStyle(color: _muted),
             ),
             const SizedBox(height: 14),
-            GlassSegmentedControl(
-              segments: const ['Video', 'Musik'],
-              selectedIndex: _mode,
-              onSegmentSelected: (i) => setState(() => _mode = i),
+            SegmentedButton<int>(
+              segments: const [
+                ButtonSegment(value: 0, label: Text('Video')),
+                ButtonSegment(value: 1, label: Text('Musik')),
+              ],
+              selected: {_mode},
+              onSelectionChanged: (v) => setState(() => _mode = v.first),
             ),
             if (_mode == 0) ...[
               const SizedBox(height: 10),
-              GlassSegmentedControl(
-                segments: const ['Tanpa watermark', 'Watermark TikTok'],
-                selectedIndex: _wm,
-                onSegmentSelected: (i) => setState(() => _wm = i),
+              SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment(value: 0, label: Text('Tanpa watermark')),
+                  ButtonSegment(value: 1, label: Text('Watermark')),
+                ],
+                selected: {_wm},
+                onSelectionChanged: (v) => setState(() => _wm = v.first),
               ),
             ],
             const SizedBox(height: 14),
