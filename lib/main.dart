@@ -337,6 +337,8 @@ Future<void> main() async {
     LiquidGlassWidgets.wrap(
       child: const ToolboxApp(),
       brightnessResolver: Theme.maybeBrightnessOf,
+      // Kualitas kaca menyesuaikan kemampuan HP supaya tidak lag.
+      adaptiveQuality: true,
     ),
   );
 }
@@ -490,9 +492,15 @@ class _ShellState extends State<Shell> {
       items: _items,
       onSaved: _saved,
       onOpen: _open,
+      onEdit: _editItem,
     );
     _search = SearchPage(onOpenTikTok: _openTikTok);
-    _lib = LibraryPage(items: _items, onOpen: _open, onRefresh: _scan);
+    _lib = LibraryPage(
+      items: _items,
+      onOpen: _open,
+      onEdit: _editItem,
+      onRefresh: _scan,
+    );
   }
 
   void _saved(LibItem it) {
@@ -506,6 +514,9 @@ class _ShellState extends State<Shell> {
   }
 
   void _open(LibItem it) => openItemSheet(context, it);
+
+  void _editItem(LibItem it) =>
+      openEditor(context, it, existing: _items, onSaved: _saved);
 
   /// Membaca isi folder Download/Toolpack (termasuk unduhan versi lama).
   Future<void> _scan() async {
@@ -771,7 +782,8 @@ class _Caption extends StatelessWidget {
       );
 }
 
-/// Border liquid glass: putih dan hitam selang-seling di sepanjang tepi.
+/// Border liquid glass: sisi lurus abu terang, dan tiap lengkungan memudar
+/// ke hitam tepat di tengah lengkungannya.
 class _EdgePainter extends CustomPainter {
   _EdgePainter(this.radius, this.strength);
   final double radius;
@@ -780,23 +792,48 @@ class _EdgePainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final s = _cl(strength, 0, 1);
-    final rect = Offset.zero & size;
-    final rr = RRect.fromRectAndRadius(
-      rect.deflate(.75),
-      Radius.circular(radius),
-    );
-    final white = Color.fromRGBO(255, 255, 255, .70 + .25 * s);
-    final black = Color.fromRGBO(0, 0, 0, .55 + .20 * s);
-    final paint = Paint()
+    const sw = 1.4;
+    const half = sw / 2;
+    final w = size.width;
+    final h = size.height;
+    final r = math.min(radius, math.min(w, h) / 2) - half;
+    if (r <= 0) return;
+
+    final light = Color.fromRGBO(255, 255, 255, .34 + .26 * s);
+    final dark = Color.fromRGBO(0, 0, 0, .85);
+
+    final line = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5
-      ..shader = LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [white, black, white, black, white],
-        stops: const [0, .25, .5, .75, 1],
-      ).createShader(rect);
-    canvas.drawRRect(rr, paint);
+      ..strokeWidth = sw
+      ..color = light;
+
+    // Sisi lurus: atas, bawah, kiri, kanan.
+    canvas.drawLine(Offset(half + r, half), Offset(w - half - r, half), line);
+    canvas.drawLine(
+        Offset(half + r, h - half), Offset(w - half - r, h - half), line);
+    canvas.drawLine(Offset(half, half + r), Offset(half, h - half - r), line);
+    canvas.drawLine(
+        Offset(w - half, half + r), Offset(w - half, h - half - r), line);
+
+    // Lengkungan: abu terang -> hitam di tengah -> abu terang.
+    void arc(Offset c, double a0) {
+      final rect = Rect.fromCircle(center: c, radius: r);
+      final p = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = sw
+        ..shader = SweepGradient(
+          startAngle: a0,
+          endAngle: a0 + math.pi / 2,
+          colors: [light, dark, light],
+          stops: const [0, .5, 1],
+        ).createShader(rect);
+      canvas.drawArc(rect, a0, math.pi / 2, false, p);
+    }
+
+    arc(Offset(half + r, half + r), math.pi); // kiri atas
+    arc(Offset(w - half - r, half + r), 1.5 * math.pi); // kanan atas
+    arc(Offset(w - half - r, h - half - r), 0); // kanan bawah
+    arc(Offset(half + r, h - half - r), math.pi / 2); // kiri bawah
   }
 
   @override
@@ -810,7 +847,7 @@ class TpGlass extends StatelessWidget {
     super.key,
     required this.child,
     this.radius = 28,
-    this.blur = 18,
+    this.blur = 12,
     this.strength = 0,
     this.glow = 0,
     this.padding = EdgeInsets.zero,
@@ -1950,6 +1987,351 @@ class _MediaPlayerState extends State<_MediaPlayer> {
 }
 
 // ===========================================================================
+// Tekan lama pada unduhan: menu kaca -> edit (warna video, suara, tempo)
+// ===========================================================================
+
+void _after(VoidCallback fn) {
+  Future.delayed(const Duration(milliseconds: 260), fn);
+}
+
+/// Membungkus satu item unduhan dengan menu tekan-lama bawaan paket glass.
+/// Posisi menu diatur otomatis (buka ke atas bila ruang bawah kurang).
+Widget tpItemMenu({
+  required LibItem item,
+  required double radius,
+  required void Function(LibItem item) onOpen,
+  required void Function(LibItem item) onEdit,
+  required Widget child,
+}) {
+  return Builder(
+    builder: (ctx) => GlassContextMenu(
+      rowBorderRadius: radius,
+      menuWidth: 250,
+      backgroundColor: const Color(0xFF16171B),
+      actions: [
+        GlassContextMenuAction(
+          icon: const Icon(Icons.play_circle_outline_rounded),
+          child: const Text('Putar'),
+          onPressed: () => _after(() => onOpen(item)),
+        ),
+        if (item.kind != 'image')
+          GlassContextMenuAction(
+            icon: const Icon(Icons.tune_rounded),
+            child: const Text('Edit'),
+            onPressed: () => _after(() => onEdit(item)),
+          ),
+        GlassContextMenuAction(
+          icon: const Icon(Icons.open_in_new_rounded),
+          child: const Text('Buka di aplikasi lain'),
+          onPressed: () => _after(() {
+            if (ctx.mounted) _openExternal(ctx, item);
+          }),
+        ),
+      ],
+      child: child,
+    ),
+  );
+}
+
+Future<void> _runFfmpeg(List<String> args) async {
+  final session = await FFmpegKit.executeWithArguments(args);
+  final rc = await session.getReturnCode();
+  if (rc == null || rc.getValue() != 0) {
+    final out = (await session.getOutput()) ?? '';
+    final tail = out.length > 240 ? out.substring(out.length - 240) : out;
+    throw Exception('FFmpeg gagal: $tail');
+  }
+}
+
+/// Mengolah file unduhan dengan EditSpec. preview = 12 detik pertama, kecil.
+Future<void> _ffEdit(
+  LibItem item,
+  EditSpec e,
+  String out, {
+  required bool preview,
+}) async {
+  final src = await _resolveItemFile(item);
+  final af = e.audioFilter();
+  final look = e.lookFilter();
+  final speed = e.speed;
+  final lim = preview ? <String>['-t', '12'] : <String>[];
+
+  if (item.kind == 'audio') {
+    await _runFfmpeg([
+      '-y',
+      '-i',
+      src.path,
+      '-vn',
+      if (af != null) ...['-af', af],
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      ...lim,
+      out,
+    ]);
+    return;
+  }
+
+  final vf = <String>[
+    if (look != null) look,
+    if ((speed - 1).abs() > .0005) 'setpts=PTS/${speed.toStringAsFixed(4)}',
+    if (preview) 'scale=-2:480',
+  ];
+  final vArgs = vf.isNotEmpty
+      ? [
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-crf',
+          preview ? '30' : '24',
+          '-pix_fmt',
+          'yuv420p',
+        ]
+      : ['-c:v', 'copy'];
+  final aArgs = af != null
+      ? ['-af', af, '-c:a', 'aac', '-b:a', '192k']
+      : ['-c:a', 'copy'];
+  await _runFfmpeg([
+    '-y',
+    '-i',
+    src.path,
+    if (vf.isNotEmpty) ...['-vf', vf.join(',')],
+    ...vArgs,
+    ...aArgs,
+    ...lim,
+    out,
+  ]);
+}
+
+/// Nama hasil edit yang belum dipakai: nama-edit.mp4, nama-edit2.mp4, ...
+String _editName(LibItem item, List<LibItem> existing) {
+  final dot = item.name.lastIndexOf('.');
+  var base = dot > 0 ? item.name.substring(0, dot) : item.name;
+  base = base.replaceFirst(RegExp(r'-edit\d*$'), '');
+  final ext = item.kind == 'audio' ? 'm4a' : 'mp4';
+  final used = {
+    for (final i in existing)
+      if (i.folder == item.folder) i.name,
+  };
+  var name = '$base-edit.$ext';
+  var n = 2;
+  while (used.contains(name)) {
+    name = '$base-edit$n.$ext';
+    n++;
+  }
+  return name;
+}
+
+/// Editor unduhan. Aslinya tidak diubah: hasil edit disimpan sebagai file baru,
+/// dan semua pilihan bisa dikembalikan ke Normal sebelum disimpan.
+Future<void> openEditor(
+  BuildContext host,
+  LibItem item, {
+  required List<LibItem> existing,
+  required void Function(LibItem item) onSaved,
+}) {
+  final spec = EditSpec();
+  final status = ValueNotifier<String>('');
+  final isVideo = item.kind == 'video';
+  var busy = false;
+
+  Future<void> preview() async {
+    if (busy) return;
+    if (!spec.changed) {
+      status.value = 'Pilih warna atau suara dulu, baru pratinjau.';
+      return;
+    }
+    status.value = '';
+    await GlassDialog.show<void>(
+      context: host,
+      title: 'Pratinjau',
+      content: _MediaPlayer(
+        video: isVideo,
+        source: (st) async {
+          st('Memproses (FFmpeg)...');
+          final tmp = await getTemporaryDirectory();
+          final out = '${tmp.path}/preview-'
+              '${DateTime.now().millisecondsSinceEpoch}.${isVideo ? 'mp4' : 'm4a'}';
+          await _ffEdit(item, spec, out, preview: true);
+          return File(out);
+        },
+      ),
+      actions: [
+        GlassDialogAction(
+          label: 'Tutup',
+          onPressed: () => Navigator.of(host).pop(),
+        ),
+      ],
+    );
+  }
+
+  Future<void> save() async {
+    if (busy) return;
+    if (!spec.changed) {
+      status.value = 'Belum ada perubahan. Pilih warna atau suara dulu.';
+      return;
+    }
+    busy = true;
+    status.value = 'Memproses (FFmpeg)...';
+    try {
+      final tmp = await getTemporaryDirectory();
+      final name = _editName(item, existing);
+      final out = '${tmp.path}/$name';
+      await _ffEdit(item, spec, out, preview: false);
+      final sub = item.folder.isEmpty ? 'Toolpack/Edit' : item.folder;
+      final r = await _native.invokeMapMethod<String, String>('save', {
+        'path': out,
+        'sub': sub,
+        'name': name,
+        'mime': isVideo ? 'video/mp4' : 'audio/mp4',
+      });
+      onSaved(LibItem(
+        name: name,
+        path: r?['path'] ?? '',
+        uri: r?['uri'] ?? '',
+        kind: item.kind,
+        folder: sub,
+      ));
+      if (host.mounted) Navigator.of(host).pop();
+    } catch (e) {
+      status.value = 'Gagal: $e';
+    } finally {
+      busy = false;
+    }
+  }
+
+  return GlassDialog.show<void>(
+    context: host,
+    title: 'Edit',
+    message: item.name,
+    content: _EditorBody(
+      edit: spec,
+      video: isVideo,
+      status: status,
+      onPreview: preview,
+    ),
+    actions: [
+      GlassDialogAction(label: 'Simpan', isPrimary: true, onPressed: save),
+      GlassDialogAction(
+        label: 'Batal',
+        onPressed: () {
+          if (!busy) Navigator.of(host).pop();
+        },
+      ),
+    ],
+  );
+}
+
+class _EditorBody extends StatelessWidget {
+  const _EditorBody({
+    required this.edit,
+    required this.video,
+    required this.status,
+    required this.onPreview,
+  });
+  final EditSpec edit;
+  final bool video;
+  final ValueNotifier<String> status;
+  final VoidCallback onPreview;
+
+  Widget _label(String t) => Padding(
+        padding: const EdgeInsets.fromLTRB(2, 14, 0, 6),
+        child: Text(
+          t.toUpperCase(),
+          style: const TextStyle(
+            color: _muted,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1.1,
+          ),
+        ),
+      );
+
+  Widget _pill(String label, IconData icon, VoidCallback onTap) => Expanded(
+        child: TpPressable(
+          onTap: onTap,
+          child: Container(
+            height: 44,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: _w(.10),
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(color: _w(.16)),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 18),
+                const SizedBox(width: 6),
+                Text(label,
+                    style: const TextStyle(fontWeight: FontWeight.w600)),
+              ],
+            ),
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.of(context).size.height * .52,
+      ),
+      child: SingleChildScrollView(
+        child: AnimatedBuilder(
+          animation: edit,
+          builder: (context, _) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (video) ...[
+                _label('Warna video'),
+                _PickRows(
+                  names: [for (final o in _looks) o.name],
+                  descs: [for (final o in _looks) o.desc],
+                  selected: edit.look,
+                  onPick: (i) => edit.update(look: i),
+                ),
+              ],
+              _label('Gaya suara'),
+              _PickRows(
+                names: [for (final o in _styles) o.name],
+                descs: [for (final o in _styles) o.desc],
+                selected: edit.style,
+                onPick: (i) => edit.update(style: i),
+              ),
+              _label('Tempo dan nada'),
+              _TempoBody(edit: edit),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  _pill('Pratinjau', Icons.play_arrow_rounded, onPreview),
+                  const SizedBox(width: 10),
+                  _pill('Normal', Icons.restart_alt_rounded, edit.resetAll),
+                ],
+              ),
+              ValueListenableBuilder<String>(
+                valueListenable: status,
+                builder: (context, v, _) => v.isEmpty
+                    ? const SizedBox(height: 4)
+                    : Padding(
+                        padding: const EdgeInsets.only(top: 10, left: 2),
+                        child: Text(v,
+                            style:
+                                const TextStyle(color: _muted, fontSize: 13)),
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ===========================================================================
 // Halaman
 // ===========================================================================
 
@@ -1959,10 +2341,12 @@ class HomePage extends StatefulWidget {
     required this.items,
     required this.onSaved,
     required this.onOpen,
+    required this.onEdit,
   });
   final List<LibItem> items;
   final void Function(LibItem item) onSaved;
   final void Function(LibItem item) onOpen;
+  final void Function(LibItem item) onEdit;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -2122,7 +2506,12 @@ class _HomePageState extends State<HomePage> {
                   separatorBuilder: (_, __) => const SizedBox(width: 12),
                   itemBuilder: (_, i) {
                     final it = widget.items[i];
-                    return TpPressable(
+                    return tpItemMenu(
+                      item: it,
+                      radius: 26,
+                      onOpen: widget.onOpen,
+                      onEdit: widget.onEdit,
+                      child: TpPressable(
                       onTap: () => widget.onOpen(it),
                       child: Container(
                         width: 130,
@@ -2155,6 +2544,7 @@ class _HomePageState extends State<HomePage> {
                           ],
                         ),
                       ),
+                    ),
                     );
                   },
                 ),
@@ -2284,71 +2674,85 @@ class LibraryPage extends StatelessWidget {
     super.key,
     required this.items,
     required this.onOpen,
+    required this.onEdit,
     required this.onRefresh,
   });
   final List<LibItem> items;
   final void Function(LibItem item) onOpen;
+  final void Function(LibItem item) onEdit;
   final Future<void> Function() onRefresh;
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
+    // ListView.builder: hanya item yang terlihat yang dibangun (anti lag).
+    return ListView.builder(
       primary: false,
       padding: _pagePadding(context),
-      children: [
-        TpAppear(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Expanded(child: _Title('Pustaka')),
-              GlassIconButton(
-                icon: const Icon(Icons.refresh_rounded),
-                onPressed: () => onRefresh(),
-              ),
-            ],
-          ),
-        ),
-        const TpAppear(
-          delay: 60,
-          child: Padding(
-            padding: EdgeInsets.only(bottom: 12),
-            child: Text(
-              'Isi folder Download/Toolpack. Ketuk untuk memilih cara memutar.',
-              style: TextStyle(color: _muted),
+      itemCount: 2 + (items.isEmpty ? 1 : items.length),
+      itemBuilder: (context, i) {
+        if (i == 0) {
+          return TpAppear(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Expanded(child: _Title('Pustaka')),
+                GlassIconButton(
+                  icon: const Icon(Icons.refresh_rounded),
+                  onPressed: () => onRefresh(),
+                ),
+              ],
             ),
-          ),
-        ),
-        if (items.isEmpty)
-          const TpAppear(
+          );
+        }
+        if (i == 1) {
+          return const TpAppear(
+            delay: 60,
+            child: Padding(
+              padding: EdgeInsets.only(bottom: 12),
+              child: Text(
+                'Ketuk untuk memutar. Tekan lama untuk edit.',
+                style: TextStyle(color: _muted),
+              ),
+            ),
+          );
+        }
+        if (items.isEmpty) {
+          return const TpAppear(
             delay: 120,
             child: _Card(
               padding: EdgeInsets.zero,
               child: ListTile(title: Text('Belum ada unduhan.')),
             ),
-          )
-        else
-          for (var i = 0; i < items.length; i++)
-            TpPressable(
-              onTap: () => onOpen(items[i]),
-              child: _Card(
-                padding: EdgeInsets.zero,
-                child: ListTile(
-                  leading: Icon(_kindIcon(items[i].kind)),
-                  title: Text(
-                    items[i].name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: Text(
-                    'Download/${items[i].folder}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  trailing: const Icon(Icons.play_circle_outline_rounded),
+          );
+        }
+        final it = items[i - 2];
+        return tpItemMenu(
+          item: it,
+          radius: 28,
+          onOpen: onOpen,
+          onEdit: onEdit,
+          child: TpPressable(
+            onTap: () => onOpen(it),
+            child: _Card(
+              padding: EdgeInsets.zero,
+              child: ListTile(
+                leading: Icon(_kindIcon(it.kind)),
+                title: Text(
+                  it.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
+                subtitle: Text(
+                  'Download/${it.folder}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.play_circle_outline_rounded),
               ),
             ),
-      ],
+          ),
+        );
+      },
     );
   }
 }
@@ -2390,114 +2794,93 @@ class MePage extends StatelessWidget {
 }
 
 // ===========================================================================
-// TikTok downloader (API tikwm) + menu edit (widget liquid glass dari paket)
+// TikTok downloader (API tikwm)
 // ===========================================================================
 
-/// Judul opsi + tombol ⋮ (GlassPullDownButton) di sisi kanan.
+/// Judul kecil untuk kelompok opsi.
 class _OptionHeader extends StatelessWidget {
-  const _OptionHeader({required this.text, required this.items});
+  const _OptionHeader({required this.text});
   final String text;
-  final List<Widget> items;
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(6, 10, 0, 6),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              text.toUpperCase(),
-              style: const TextStyle(
-                color: _muted,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 1.1,
-              ),
-            ),
-          ),
-          GlassPullDownButton(
-            icon: const Icon(Icons.more_vert_rounded),
-            buttonWidth: 40,
-            buttonHeight: 40,
-            menuWidth: 270,
-            items: items,
-          ),
-        ],
+      padding: const EdgeInsets.fromLTRB(6, 10, 0, 8),
+      child: Text(
+        text.toUpperCase(),
+        style: const TextStyle(
+          color: _muted,
+          fontSize: 12.5,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 1.1,
+        ),
       ),
     );
   }
 }
 
-/// Isi dialog "Gaya suara": daftar pilihan + centang, teks sesuai desain.
-class _StyleList extends StatelessWidget {
-  const _StyleList({required this.edit});
-  final EditSpec edit;
+/// Daftar pilihan + centang (dipakai untuk warna video dan gaya suara).
+class _PickRows extends StatelessWidget {
+  const _PickRows({
+    required this.names,
+    required this.descs,
+    required this.selected,
+    required this.onPick,
+  });
+  final List<String> names;
+  final List<String> descs;
+  final int selected;
+  final void Function(int index) onPick;
 
   @override
   Widget build(BuildContext context) {
-    return ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.of(context).size.height * .5,
-      ),
-      child: SingleChildScrollView(
-        child: AnimatedBuilder(
-          animation: edit,
-          builder: (context, _) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (var i = 0; i < _styles.length; i++)
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    edit.update(style: i);
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 11),
-                    decoration: BoxDecoration(
-                      border: Border(
-                        top: BorderSide(color: _w(.10)),
-                      ),
-                    ),
-                    child: Row(
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < names.length; i++)
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              onPick(i);
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: _w(.10))),
+              ),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 34,
+                    child: selected == i
+                        ? const Icon(Icons.check_rounded, size: 22)
+                        : null,
+                  ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        SizedBox(
-                          width: 34,
-                          child: edit.style == i
-                              ? const Icon(Icons.check_rounded, size: 22)
-                              : null,
-                        ),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                _styles[i].name,
-                                style: const TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                _styles[i].desc,
-                                style: const TextStyle(
-                                  fontSize: 13.5,
-                                  color: _muted,
-                                ),
-                              ),
-                            ],
+                        Text(
+                          names[i],
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w500,
                           ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          descs[i],
+                          style: const TextStyle(fontSize: 13, color: _muted),
                         ),
                       ],
                     ),
                   ),
-                ),
-            ],
+                ],
+              ),
+            ),
           ),
-        ),
-      ),
+      ],
     );
   }
 }
@@ -2916,15 +3299,6 @@ class _TikTokCardState extends State<TikTokCard> {
     }
   }
 
-  Future<File> _renderPreview(void Function(String) status) async {
-    final tmp = await getTemporaryDirectory();
-    final ext = _mode == 1 ? 'm4a' : 'mp4';
-    final out =
-        '${tmp.path}/preview-${DateTime.now().millisecondsSinceEpoch}.$ext';
-    await _produce(out, preview: true, status: status);
-    return File(out);
-  }
-
   Future<LibItem> _save(
     File f,
     String sub,
@@ -3022,145 +3396,6 @@ class _TikTokCardState extends State<TikTokCard> {
         });
       }
     }
-  }
-
-  // ------------------------------------------------------------- menu & dialog
-
-  void _later(VoidCallback fn) {
-    Future.delayed(const Duration(milliseconds: 260), () {
-      if (mounted) fn();
-    });
-  }
-
-  String _tempoText() {
-    final t = _edit.tempo.toStringAsFixed(1).replaceAll('.', ',');
-    if (_edit.semis.abs() < .01) return '$t×';
-    final n = _edit.semis.round();
-    return '$t× · ${n > 0 ? '+' : ''}$n';
-  }
-
-  String _soundSummary() => _edit.soundChanged
-      ? '${_styles[_edit.style].name} · ${_tempoText()}'
-      : 'Normal';
-
-  void _showPreview() {
-    if (_d == null) return;
-    GlassDialog.show<void>(
-      context: context,
-      title: 'Pratinjau',
-      content: _MediaPlayer(
-        video: _mode != 1,
-        source: _renderPreview,
-      ),
-      actions: [
-        GlassDialogAction(
-          label: 'Tutup',
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-      ],
-    );
-  }
-
-  void _showStyleDialog() {
-    GlassDialog.show<void>(
-      context: context,
-      barrierDismissible: true,
-      title: 'Gaya suara',
-      content: _StyleList(edit: _edit),
-      actions: [
-        GlassDialogAction(
-          label: 'Oke',
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-      ],
-    );
-  }
-
-  void _showTempoDialog() {
-    GlassDialog.show<void>(
-      context: context,
-      barrierDismissible: true,
-      title: 'Tempo dan nada',
-      content: _TempoBody(edit: _edit),
-      actions: [
-        GlassDialogAction(label: 'Atur ulang', onPressed: _edit.resetTempo),
-        GlassDialogAction(
-          label: 'Oke',
-          isPrimary: true,
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-      ],
-    );
-  }
-
-  /// Isi menu ⋮: Pratinjau di atas, lalu menu Video dan menu Suara.
-  List<Widget> _menuItems({required bool showVideo}) {
-    final e = _edit;
-    return [
-      GlassMenuItem(
-        title: 'Pratinjau',
-        subtitle: 'Dengar hasil edit',
-        icon: const Icon(Icons.play_circle_outline_rounded),
-        onTap: () => _later(_showPreview),
-      ),
-      const GlassMenuDivider(),
-      if (showVideo)
-        GlassMenuItem(
-          title: 'Video',
-          subtitle: _looks[e.look].name,
-          icon: const Icon(Icons.movie_outlined),
-          onTap: () {},
-          submenu: [
-            for (var i = 0; i < _looks.length; i++)
-              GlassMenuItem(
-                title: _looks[i].name,
-                subtitle: _looks[i].desc,
-                trailing: e.look == i ? const Icon(Icons.check_rounded) : null,
-                onTap: () => e.update(look: i),
-              ),
-          ],
-        ),
-      GlassMenuItem(
-        title: 'Suara',
-        subtitle: _soundSummary(),
-        icon: const Icon(Icons.graphic_eq_rounded),
-        onTap: () {},
-        submenu: [
-          GlassMenuItem(
-            title: 'Gaya suara',
-            subtitle: _styles[e.style].name,
-            icon: const Icon(Icons.auto_awesome_rounded),
-            onTap: () => _later(_showStyleDialog),
-          ),
-          GlassMenuItem(
-            title: 'Tempo dan nada',
-            subtitle: _tempoText(),
-            icon: const Icon(Icons.speed_rounded),
-            onTap: () => _later(_showTempoDialog),
-          ),
-        ],
-      ),
-    ];
-  }
-
-  Widget _editSummary({required bool showVideo}) {
-    final e = _edit;
-    final parts = <String>[
-      if (e.style != 0) _styles[e.style].name,
-      if ((e.tempo - 1).abs() > .001) '${e.tempo.toStringAsFixed(2)}×',
-      if (e.semis.abs() > .001) '${e.semis.round()} semiton',
-      if (showVideo && e.look != 0) _looks[e.look].name,
-    ];
-    return TpReveal(
-      show: parts.isNotEmpty,
-      child: Padding(
-        padding: const EdgeInsets.only(left: 6, bottom: 8),
-        child: Text(
-          'Edit: ${parts.join(' · ')}',
-          style: const TextStyle(color: Color(0xFFC9CBD2), fontSize: 13),
-        ),
-      ),
-    );
   }
 
   // ------------------------------------------------------------------ UI
@@ -3296,17 +3531,13 @@ class _TikTokCardState extends State<TikTokCard> {
                     if (i != 0) _wm = -1;
                   }),
                 ),
-                // Video: opsi watermark + menu ⋮ (Pratinjau, Video, Suara)
+                // Video: opsi watermark
                 TpReveal(
                   show: _mode == 0,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _OptionHeader(
-                        text: 'Opsi video · watermark',
-                        items: _menuItems(showVideo: true),
-                      ),
-                      _editSummary(showVideo: true),
+                      const _OptionHeader(text: 'Opsi video · watermark'),
                       TpChoice(
                         labels: const ['Tanpa', 'TikTok', 'Custom'],
                         index: _wm,
@@ -3326,35 +3557,17 @@ class _TikTokCardState extends State<TikTokCard> {
                     ],
                   ),
                 ),
-                // Musik: hanya menu Suara
-                TpReveal(
-                  show: _mode == 1,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _OptionHeader(
-                        text: 'Opsi musik',
-                        items: _menuItems(showVideo: false),
-                      ),
-                      _editSummary(showVideo: false),
-                    ],
-                  ),
-                ),
-                // Cover + musik: menu Video (warna cover) dan Suara
+                // Cover + musik
                 TpReveal(
                   show: _mode == 2,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _OptionHeader(
-                        text: 'Opsi cover',
-                        items: _menuItems(showVideo: true),
-                      ),
-                      _editSummary(showVideo: true),
                       const Padding(
-                        padding: EdgeInsets.only(left: 6),
+                        padding: EdgeInsets.only(left: 6, top: 12),
                         child: Text(
-                          'Cover asli digabung dengan musik menjadi satu video.',
+                          'Cover asli digabung dengan musik menjadi satu video.\n'
+                          'Untuk ganti warna atau suara, tekan lama hasil unduhan.',
                           style: TextStyle(color: _muted, fontSize: 13),
                         ),
                       ),
