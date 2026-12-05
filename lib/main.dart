@@ -4,7 +4,7 @@ import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/physics.dart' as phys;
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
@@ -20,21 +20,90 @@ const _cardColor = Color(0xE60E0F12);
 /// true = api putih/abu (hitam-putih). false = api oranye.
 const bool kMonoFlame = true;
 
-// Pegas "jelly" ala iOS: sedikit underdamped sehingga membal halus.
-const _jelly = phys.SpringDescription(mass: 1, stiffness: 420, damping: 24);
-const _follow = phys.SpringDescription(mass: 1, stiffness: 800, damping: 44);
-
 Color _w(double o) => Color.fromRGBO(255, 255, 255, _cl(o, 0, 1));
 
 double _cl(double v, double a, double b) => v < a ? a : (v > b ? b : v);
 
-void _springTo(
-  AnimationController c,
-  double target, {
-  phys.SpringDescription spring = _jelly,
-}) {
-  c.animateWith(phys.SpringSimulation(spring, c.value, target, c.velocity));
+/// Pegas satu dimensi yang terus berjalan (tanpa restart), jadi gerakannya mulus.
+class _Sp {
+  _Sp(double v)
+      : x = v,
+        t = v;
+  double x;
+  double t;
+  double v = 0;
+  double k = 380;
+  double z = .62;
+
+  bool get settled => (x - t).abs() < .0008 && v.abs() < .02;
+
+  void to(double target, {double k = 380, double z = .62}) {
+    t = target;
+    this.k = k;
+    this.z = z;
+  }
+
+  void snap(double value) {
+    x = value;
+    t = value;
+    v = 0;
+  }
+
+  void step(double dt) {
+    final c = 2 * z * math.sqrt(k);
+    var rem = dt;
+    while (rem > 1e-9) {
+      final h = rem > .008 ? .008 : rem;
+      rem -= h;
+      v += (-k * (x - t) - c * v) * h;
+      x += v * h;
+    }
+  }
 }
+
+/// Menjalankan sekumpulan pegas lewat satu Ticker; berhenti sendiri saat diam.
+class _Runner {
+  _Runner(TickerProvider vsync, this.springs) {
+    _ticker = vsync.createTicker(_onTick);
+  }
+  final List<_Sp> springs;
+  final ValueNotifier<int> tick = ValueNotifier<int>(0);
+  late final Ticker _ticker;
+  Duration _last = Duration.zero;
+
+  void kick() {
+    if (!_ticker.isActive) {
+      _last = Duration.zero;
+      _ticker.start();
+    }
+  }
+
+  void _onTick(Duration elapsed) {
+    var dt = (elapsed - _last).inMicroseconds / 1000000.0;
+    _last = elapsed;
+    if (dt <= 0) dt = 1 / 60;
+    if (dt > .034) dt = .034;
+    var allSettled = true;
+    for (final s in springs) {
+      s.step(dt);
+      if (!s.settled) allSettled = false;
+    }
+    if (allSettled) {
+      for (final s in springs) {
+        s.x = s.t;
+        s.v = 0;
+      }
+      _ticker.stop();
+    }
+    tick.value++;
+  }
+
+  void dispose() {
+    _ticker.dispose();
+    tick.dispose();
+  }
+}
+
 
 // ===========================================================================
 // main
@@ -142,18 +211,20 @@ class _ShellState extends State<Shell> {
           children: [
             for (var i = 0; i < pages.length; i++)
               Positioned.fill(
-                child: TickerMode(
-                  enabled: i == _tab,
-                  child: IgnorePointer(
-                    ignoring: i != _tab,
-                    child: AnimatedOpacity(
-                      opacity: i == _tab ? 1 : 0,
-                      duration: const Duration(milliseconds: 320),
+                child: IgnorePointer(
+                  ignoring: i != _tab,
+                  child: AnimatedOpacity(
+                    opacity: i == _tab ? 1 : 0,
+                    duration: const Duration(milliseconds: 320),
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedSlide(
+                      offset: i == _tab ? Offset.zero : const Offset(0, .03),
+                      duration: const Duration(milliseconds: 420),
                       curve: Curves.easeOutCubic,
-                      child: AnimatedSlide(
-                        offset: i == _tab ? Offset.zero : const Offset(0, .03),
-                        duration: const Duration(milliseconds: 420),
-                        curve: Curves.easeOutCubic,
+                      // TickerMode di dalam: animasi fade tab tetap jalan,
+                      // hanya isi halaman (api, dll) yang dibekukan.
+                      child: TickerMode(
+                        enabled: i == _tab,
                         child: KeyedSubtree(
                           key: ValueKey('p$i-${_visits[i]}'),
                           child: pages[i],
@@ -307,7 +378,7 @@ class _Caption extends StatelessWidget {
       );
 }
 
-/// Permukaan kaca: blur + gradasi putih + garis tepi.
+/// Permukaan kaca: blur + gradasi putih + garis tepi (bersih, tanpa warna pelangi).
 class TpGlass extends StatelessWidget {
   const TpGlass({
     super.key,
@@ -315,83 +386,46 @@ class TpGlass extends StatelessWidget {
     this.radius = 28,
     this.blur = 18,
     this.strength = 0,
+    this.glow = 0,
     this.padding = EdgeInsets.zero,
   });
   final Widget child;
   final double radius;
   final double blur;
   final double strength;
+  final double glow;
   final EdgeInsetsGeometry padding;
 
   @override
   Widget build(BuildContext context) {
-    final s = _cl(strength, 0, 1);
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-        child: Container(
-          padding: padding,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(radius),
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [_w(.18 + .12 * s), _w(.05 + .07 * s)],
+    final st = _cl(strength, 0, 1);
+    final gl = _cl(glow, 0, 1);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        boxShadow: [BoxShadow(color: _w(.15 * gl), blurRadius: 26)],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+          child: Container(
+            padding: padding,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(radius),
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [_w(.20 + .12 * st), _w(.07 + .07 * st)],
+              ),
+              border: Border.all(color: _w(.22 + .22 * st), width: 1),
             ),
-            border: Border.all(color: _w(.24 + .30 * s), width: 1),
+            child: child,
           ),
-          child: child,
         ),
       ),
     );
   }
-}
-
-/// Tepi lensa: dispersi merah (kiri) - biru (kanan) + kilap putih di atas.
-class _RimPainter extends CustomPainter {
-  _RimPainter(this.amount, this.radius);
-  final double amount;
-  final double radius;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final a = _cl(amount, 0, 1);
-    if (a < .01) return;
-    final rect = Offset.zero & size;
-    final rr = RRect.fromRectAndRadius(rect.deflate(1), Radius.circular(radius));
-
-    final side = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.4
-      ..shader = LinearGradient(
-        colors: [
-          Color.fromRGBO(255, 80, 80, .65 * a),
-          const Color.fromRGBO(255, 255, 255, 0),
-          const Color.fromRGBO(255, 255, 255, 0),
-          Color.fromRGBO(80, 190, 255, .70 * a),
-        ],
-        stops: const [0, .3, .7, 1],
-      ).createShader(rect);
-    canvas.drawRRect(rr, side);
-
-    final top = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.6
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.center,
-        colors: [
-          Color.fromRGBO(255, 255, 255, .75 * a),
-          const Color.fromRGBO(255, 255, 255, 0),
-        ],
-      ).createShader(rect);
-    canvas.drawRRect(rr, top);
-  }
-
-  @override
-  bool shouldRepaint(_RimPainter old) =>
-      old.amount != amount || old.radius != radius;
 }
 
 /// Efek tekan ala iOS: mengecil saat ditekan, membal saat dilepas.
@@ -503,25 +537,25 @@ class TpButton extends StatefulWidget {
 }
 
 class _TpButtonState extends State<TpButton> with TickerProviderStateMixin {
-  late final AnimationController _p = AnimationController.unbounded(vsync: this);
-  late final AnimationController _x = AnimationController.unbounded(vsync: this);
-  late final AnimationController _y = AnimationController.unbounded(vsync: this);
+  final _p = _Sp(0);
+  final _x = _Sp(0);
+  final _y = _Sp(0);
+  late final _Runner _run = _Runner(this, [_p, _x, _y]);
   bool _held = false;
 
   bool get _enabled => widget.onTap != null && !widget.busy;
 
   @override
   void dispose() {
-    _p.dispose();
-    _x.dispose();
-    _y.dispose();
+    _run.dispose();
     super.dispose();
   }
 
   void _onDown(PointerDownEvent e) {
     if (!_enabled) return;
     _held = true;
-    _springTo(_p, 1);
+    _p.to(1, k: 340, z: .6);
+    _run.kick();
     HapticFeedback.selectionClick();
   }
 
@@ -529,22 +563,47 @@ class _TpButtonState extends State<TpButton> with TickerProviderStateMixin {
     if (!_held) return;
     final box = context.findRenderObject() as RenderBox?;
     if (box == null) return;
-    final c = Offset(box.size.width / 2, box.size.height / 2);
-    final d = e.localPosition - c;
-    _springTo(_x, _cl(d.dx * .10, -12, 12), spring: _follow);
-    _springTo(_y, _cl(d.dy * .18, -6, 6), spring: _follow);
+    final d = e.localPosition - Offset(box.size.width / 2, box.size.height / 2);
+    _x.to(_cl(d.dx * .09, -10, 10), k: 420, z: .9);
+    _y.to(_cl(d.dy * .16, -5, 5), k: 420, z: .9);
+    _run.kick();
   }
 
   void _release() {
     if (!_held) return;
     _held = false;
-    _springTo(_p, 0);
-    _springTo(_x, 0);
-    _springTo(_y, 0);
+    _p.to(0, k: 240, z: .48);
+    _x.to(0, k: 240, z: .5);
+    _y.to(0, k: 240, z: .5);
+    _run.kick();
   }
 
   @override
   Widget build(BuildContext context) {
+    final content = Center(
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.busy)
+            const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: Colors.white,
+              ),
+            )
+          else if (widget.icon != null)
+            Icon(widget.icon, size: 20),
+          if (widget.busy || widget.icon != null) const SizedBox(width: 10),
+          Text(
+            widget.label,
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+        ],
+      ),
+    );
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: _enabled ? widget.onTap : null,
@@ -553,51 +612,23 @@ class _TpButtonState extends State<TpButton> with TickerProviderStateMixin {
         onPointerMove: _onMove,
         onPointerUp: (_) => _release(),
         onPointerCancel: (_) => _release(),
-        child: AnimatedBuilder(
-          animation: Listenable.merge([_p, _x, _y]),
-          builder: (context, _) {
-            final p = _p.value;
+        child: ValueListenableBuilder<int>(
+          valueListenable: _run.tick,
+          builder: (context, _, __) {
+            final p = _cl(_p.x, 0, 1.2);
             return Opacity(
               opacity: (_enabled || widget.busy) ? 1 : .45,
               child: Transform.translate(
-                offset: Offset(_x.value, _y.value),
+                offset: Offset(_x.x, _y.x),
                 child: Transform.scale(
-                  scale: 1 + .07 * p,
+                  scale: 1 + .06 * _p.x,
                   child: SizedBox(
                     height: 56,
-                    child: CustomPaint(
-                      foregroundPainter: _RimPainter(p, 28),
-                      child: TpGlass(
-                        radius: 28,
-                        strength: p,
-                        child: Center(
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (widget.busy)
-                                const SizedBox(
-                                  width: 18,
-                                  height: 18,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
-                                  ),
-                                )
-                              else if (widget.icon != null)
-                                Icon(widget.icon, size: 20),
-                              if (widget.busy || widget.icon != null)
-                                const SizedBox(width: 10),
-                              Text(
-                                widget.label,
-                                style: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
+                    child: TpGlass(
+                      radius: 28,
+                      strength: p,
+                      glow: p,
+                      child: content,
                     ),
                   ),
                 ),
@@ -611,7 +642,7 @@ class _TpButtonState extends State<TpButton> with TickerProviderStateMixin {
 }
 
 // ===========================================================================
-// Pemilih opsi: lingkaran + bola kaca yang bisa digeser (seperti versi HTML)
+// Pemilih opsi: pil gelap seperti navbar yang meluncur, bisa digeser
 // ===========================================================================
 
 class TpChoice extends StatefulWidget {
@@ -631,41 +662,86 @@ class TpChoice extends StatefulWidget {
 
 class _TpChoiceState extends State<TpChoice> with TickerProviderStateMixin {
   static const double _h = 58;
-  static const double _pad = 14;
-  static const double _r = 13;
+  static const double _outer = 20;
+  static const double _ring = 26;
+  static const double _gapIn = 9;
+  static const double _minGap = 12;
+  static const double _padPill = 9;
+  static const double _pillH = 44;
 
-  late final AnimationController _kx = AnimationController.unbounded(vsync: this);
-  late final AnimationController _g = AnimationController.unbounded(vsync: this);
-  late final AnimationController _vis = AnimationController.unbounded(
-    vsync: this,
-    value: widget.index >= 0 ? 1.0 : 0.0,
-  );
+  final _px = _Sp(0);
+  final _pw = _Sp(80);
+  final _g = _Sp(0);
+  final _vis = _Sp(0);
+  late final _Runner _run = _Runner(this, [_px, _pw, _g, _vis]);
 
   double _width = 0;
+  double _fs = 15.5;
+  List<double> _left = const [];
+  List<double> _wid = const [];
+
   bool _active = false;
   bool _moved = false;
   double _downX = 0;
   double _downY = 0;
   double _lastX = 0;
 
-  List<int> get _flex =>
-      [for (final l in widget.labels) (l.length * 8.5 + 40).round()];
-
-  double _center(int k) {
-    final f = _flex;
-    final sum = f.fold<int>(0, (a, b) => a + b);
-    var before = 0;
-    for (var i = 0; i < k; i++) {
-      before += f[i];
-    }
-    return _pad + (_width - 2 * _pad) * before / sum + _r;
+  double _textW(String s, double fs) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: s,
+        style: TextStyle(fontSize: fs, fontWeight: FontWeight.w700),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    return tp.width;
   }
+
+  void _compute(double width) {
+    final n = widget.labels.length;
+    var fs = 15.5;
+    double content(double f) {
+      var sum = 0.0;
+      for (final l in widget.labels) {
+        sum += _ring + _gapIn + _textW(l, f);
+      }
+      return sum;
+    }
+
+    final avail = width - 2 * _outer;
+    var total = content(fs);
+    if (total + (n - 1) * _minGap > avail) {
+      final fixed = n * (_ring + _gapIn);
+      final textSum = total - fixed;
+      final room = avail - (n - 1) * _minGap - fixed;
+      fs = _cl(fs * room / textSum, 10, 15.5);
+      total = content(fs);
+    }
+    final gap = n > 1 ? _cl((avail - total) / (n - 1), 0, 999) : 0.0;
+    final left = <double>[];
+    final wid = <double>[];
+    var x = _outer;
+    for (final l in widget.labels) {
+      final w = _ring + _gapIn + _textW(l, fs);
+      left.add(x);
+      wid.add(w);
+      x += w + gap;
+    }
+    _fs = fs;
+    _left = left;
+    _wid = wid;
+  }
+
+  double _tx(int k) => _left[k] - _padPill;
+  double _tw(int k) => _wid[k] + 2 * _padPill;
+  double _cx(int k) => _left[k] + _wid[k] / 2;
 
   int _nearest(double x) {
     var best = 0;
     var bd = double.infinity;
-    for (var k = 0; k < widget.labels.length; k++) {
-      final d = (x - _center(k)).abs();
+    for (var k = 0; k < _left.length; k++) {
+      final d = (x - _cx(k)).abs();
       if (d < bd) {
         bd = d;
         best = k;
@@ -674,37 +750,49 @@ class _TpChoiceState extends State<TpChoice> with TickerProviderStateMixin {
     return best;
   }
 
+  void _goTo(int k, {bool animate = true}) {
+    if (_left.isEmpty) return;
+    if (!animate) {
+      _px.snap(_tx(k));
+      _pw.snap(_tw(k));
+    } else {
+      _px.to(_tx(k), k: 360, z: .6);
+      _pw.to(_tw(k), k: 360, z: .62);
+    }
+  }
+
   @override
   void dispose() {
-    _kx.dispose();
-    _g.dispose();
-    _vis.dispose();
+    _run.dispose();
     super.dispose();
   }
 
   @override
   void didUpdateWidget(TpChoice old) {
     super.didUpdateWidget(old);
-    if (_active || old.index == widget.index) return;
+    if (_active || old.index == widget.index || _left.isEmpty) return;
     if (widget.index >= 0) {
-      _springTo(_vis, 1);
-      _springTo(_kx, _center(widget.index));
+      _vis.to(1, k: 300, z: .8);
+      _goTo(widget.index);
     } else {
-      _springTo(_vis, 0);
+      _vis.to(0, k: 300, z: .9);
     }
+    _run.kick();
   }
 
   void _down(PointerDownEvent e) {
+    if (_left.isEmpty) return;
     _active = true;
     _moved = false;
     _downX = e.localPosition.dx;
     _lastX = _downX;
     _downY = e.position.dy;
     final k = _nearest(_downX);
-    if (_vis.value < .05) _kx.value = _center(k);
-    _springTo(_vis, 1);
-    _springTo(_g, 1);
-    _springTo(_kx, _center(k));
+    if (_vis.x < .05) _goTo(k, animate: false);
+    _goTo(k);
+    _vis.to(1, k: 300, z: .8);
+    _g.to(1, k: 320, z: .58);
+    _run.kick();
     HapticFeedback.selectionClick();
   }
 
@@ -713,11 +801,12 @@ class _TpChoiceState extends State<TpChoice> with TickerProviderStateMixin {
     final x = e.localPosition.dx;
     _lastX = x;
     if ((x - _downX).abs() > 6) _moved = true;
-    _springTo(
-      _kx,
-      _cl(x, _center(0), _center(widget.labels.length - 1)),
-      spring: _follow,
-    );
+    final k = _nearest(x);
+    final w = _tw(k);
+    final cx = _cl(x, _cx(0), _cx(_left.length - 1));
+    _px.to(cx - w / 2, k: 520, z: .9);
+    _pw.to(w, k: 380, z: .85);
+    _run.kick();
   }
 
   void _up(PointerUpEvent e) {
@@ -729,8 +818,9 @@ class _TpChoiceState extends State<TpChoice> with TickerProviderStateMixin {
       return;
     }
     final k = _nearest(_lastX);
-    _springTo(_kx, _center(k));
-    _springTo(_g, 0);
+    _goTo(k);
+    _g.to(0, k: 260, z: .5);
+    _run.kick();
     if (k != widget.index) {
       HapticFeedback.lightImpact();
       widget.onChanged(k);
@@ -738,70 +828,60 @@ class _TpChoiceState extends State<TpChoice> with TickerProviderStateMixin {
   }
 
   void _revert() {
+    if (_left.isEmpty) return;
     _active = false;
-    _springTo(_g, 0);
+    _g.to(0, k: 260, z: .5);
     if (widget.index >= 0) {
-      _springTo(_kx, _center(widget.index));
+      _goTo(widget.index);
     } else {
-      _springTo(_vis, 0);
+      _vis.to(0, k: 300, z: .9);
     }
+    _run.kick();
   }
 
-  Widget _ring() => Container(
-        width: 2 * _r,
-        height: 2 * _r,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: _w(.10),
-          border: Border.all(color: _w(.35), width: 1.5),
-        ),
-      );
-
-  Widget _knob(double h) {
-    final g = _cl(_g.value, -0.1, 1.15);
-    final gg = _cl(g, 0, 1);
-    final vis = _cl(_vis.value, 0, 1.1);
-    var s = (1 + .78 * g) * vis;
-    if (s < .001) s = .001;
+  Widget _pill(double h) {
+    final vis = _cl(_vis.x, 0, 1);
+    if (vis < .01) return const SizedBox.shrink();
+    final grab = _cl(_g.x, 0, 1);
+    final w = _pw.x < 0 ? 0.0 : _pw.x;
+    final fill = Color.lerp(
+      const Color(0x66000000),
+      const Color(0x33FFFFFF),
+      grab,
+    )!;
     return Align(
       alignment: Alignment.topLeft,
       child: Transform.translate(
-        offset: Offset(_kx.value - _r, (h - 2 * _r) / 2),
-        child: SizedBox(
-          width: 2 * _r,
-          height: 2 * _r,
+        offset: Offset(_px.x, (h - _pillH) / 2),
+        child: Opacity(
+          opacity: vis,
           child: Transform.scale(
-            scale: s,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                ClipOval(
+            scale: 1 + .07 * _g.x,
+            child: SizedBox(
+              width: w,
+              height: _pillH,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(_pillH / 2),
+                  boxShadow: [BoxShadow(color: _w(.16 * grab), blurRadius: 22)],
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(_pillH / 2),
                   child: BackdropFilter(
                     filter: ImageFilter.blur(
-                      sigmaX: .001 + 4 * gg,
-                      sigmaY: .001 + 4 * gg,
+                      sigmaX: .001 + 10 * grab,
+                      sigmaY: .001 + 10 * grab,
                     ),
                     child: Container(
                       decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: _w(.10 + .12 * gg),
-                        border: Border.all(color: _w(.55), width: 1.5),
+                        color: fill,
+                        borderRadius: BorderRadius.circular(_pillH / 2),
+                        border: Border.all(color: _w(.12 + .20 * grab)),
                       ),
                     ),
                   ),
                 ),
-                Positioned.fill(
-                  child: CustomPaint(painter: _RimPainter(gg, _r)),
-                ),
-                Container(
-                  width: 11,
-                  height: 11,
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
         ),
@@ -809,9 +889,51 @@ class _TpChoiceState extends State<TpChoice> with TickerProviderStateMixin {
     );
   }
 
+  Widget _option(int k) {
+    final sel = k == widget.index;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AnimatedContainer(
+          duration: const Duration(milliseconds: 250),
+          width: _ring,
+          height: _ring,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: _w(sel ? .14 : .08),
+            border: Border.all(color: _w(sel ? .65 : .32), width: 1.5),
+          ),
+          alignment: Alignment.center,
+          child: AnimatedScale(
+            scale: sel ? 1 : 0,
+            duration: const Duration(milliseconds: 380),
+            curve: Curves.easeOutBack,
+            child: Container(
+              width: 11,
+              height: 11,
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                shape: BoxShape.circle,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: _gapIn),
+        AnimatedDefaultTextStyle(
+          duration: const Duration(milliseconds: 250),
+          style: TextStyle(
+            fontSize: _fs,
+            fontWeight: FontWeight.w700,
+            color: sel ? Colors.white : _muted,
+          ),
+          child: Text(widget.labels[k], maxLines: 1, softWrap: false),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final flex = _flex;
     return Listener(
       onPointerDown: _down,
       onPointerMove: _move,
@@ -826,61 +948,36 @@ class _TpChoiceState extends State<TpChoice> with TickerProviderStateMixin {
         ),
         child: LayoutBuilder(
           builder: (context, cons) {
-            if (_width != cons.maxWidth) {
+            if (_width != cons.maxWidth || _left.length != widget.labels.length) {
               _width = cons.maxWidth;
+              _compute(_width);
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted && !_active) {
-                  _kx.value = _center(widget.index < 0 ? 0 : widget.index);
+                if (!mounted || _active || _left.isEmpty) return;
+                if (widget.index >= 0) {
+                  _goTo(widget.index, animate: false);
+                  _vis.snap(1);
                 }
+                _run.tick.value++;
               });
             }
             return Stack(
               clipBehavior: Clip.none,
               children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: _pad),
-                  child: Row(
-                    children: [
-                      for (var i = 0; i < widget.labels.length; i++)
-                        Expanded(
-                          flex: flex[i],
-                          child: Row(
-                            children: [
-                              _ring(),
-                              const SizedBox(width: 9),
-                              Flexible(
-                                child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  alignment: Alignment.centerLeft,
-                                  child: Text(
-                                    widget.labels[i],
-                                    maxLines: 1,
-                                    style: TextStyle(
-                                      fontSize: 15.5,
-                                      fontWeight: i == widget.index
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                      color: i == widget.index
-                                          ? Colors.white
-                                          : _muted,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
                 Positioned.fill(
                   child: IgnorePointer(
-                    child: AnimatedBuilder(
-                      animation: Listenable.merge([_kx, _g, _vis]),
-                      builder: (context, _) => _knob(cons.maxHeight),
+                    child: ValueListenableBuilder<int>(
+                      valueListenable: _run.tick,
+                      builder: (context, _, __) => _pill(cons.maxHeight),
                     ),
                   ),
                 ),
+                for (var k = 0; k < _left.length; k++)
+                  Positioned(
+                    left: _left[k],
+                    top: 0,
+                    bottom: 0,
+                    child: _option(k),
+                  ),
               ],
             );
           },
@@ -1436,7 +1533,7 @@ class MePage extends StatelessWidget {
             child: Column(
               children: [
                 ListTile(
-                  title: Text('Toolbox v1.2 (Flutter native)'),
+                  title: Text('Toolbox v1.3 (Flutter native)'),
                   subtitle:
                       Text('Tanpa WebView, tanpa HTML. UI digambar Flutter.'),
                 ),
