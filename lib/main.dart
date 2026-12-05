@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter;
 
-import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_kit.dart';
+import 'package:flutter/cupertino.dart' show CupertinoSlider;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
@@ -140,9 +142,15 @@ class LibItem {
   final String folder;
   final DateTime time;
 
-  String get mime => kind == 'video'
-      ? 'video/mp4'
-      : (kind == 'audio' ? 'audio/mpeg' : 'image/jpeg');
+  String get mime {
+    final n = name.toLowerCase();
+    if (n.endsWith('.m4a')) return 'audio/mp4';
+    if (n.endsWith('.mp3')) return 'audio/mpeg';
+    if (n.endsWith('.mp4')) return 'video/mp4';
+    return kind == 'video'
+        ? 'video/mp4'
+        : (kind == 'audio' ? 'audio/mpeg' : 'image/jpeg');
+  }
 
   Map<String, dynamic> toJson() => {
         'name': name,
@@ -187,6 +195,134 @@ class _Store {
       final f = await _file();
       await f.writeAsString(jsonEncode([for (final i in items) i.toJson()]));
     } catch (_) {}
+  }
+}
+
+// ===========================================================================
+// Edit suara & video (ditulis sendiri; diproses FFmpeg)
+// ===========================================================================
+
+class _SoundStyle {
+  const _SoundStyle(this.name, this.desc, this.speed, this.pitch, this.fx);
+  final String name;
+  final String desc;
+  final double speed; // kecepatan putar (video ikut menyesuaikan)
+  final double pitch; // rasio nada
+  final List<String> fx; // filter efek FFmpeg tambahan
+}
+
+const _styles = <_SoundStyle>[
+  _SoundStyle('Normal', 'Lagu asli', 1.0, 1.0, []),
+  _SoundStyle('Sped up', 'Lebih cepat dan tinggi', 1.25, 1.25, []),
+  _SoundStyle('Slowed + reverb', 'Lebih lambat dan rendah, dengan gema', .85,
+      .85, ['aecho=0.8:0.9:70|140|220:0.4|0.3|0.2']),
+  _SoundStyle('Nightcore', 'Jauh lebih cepat dan tinggi', 1.35, 1.35, []),
+  _SoundStyle('Lo-fi', 'Hangat, lembut, sedikit lambat', .95, .95,
+      ['highpass=f=70', 'lowpass=f=4500', 'aecho=0.7:0.6:30:0.12']),
+  _SoundStyle('8D', 'Suara berputar di sekitar kepala. Pakai headphone.', 1.0,
+      1.0, ['apulsator=hz=0.15', 'aecho=0.8:0.88:40:0.2']),
+  _SoundStyle('Konser', 'Seperti di aula besar', 1.0, 1.0,
+      ['aecho=0.8:0.88:90|160|260:0.45|0.35|0.25', 'bass=g=2']),
+];
+
+class _Opt {
+  const _Opt(this.name, this.desc);
+  final String name;
+  final String desc;
+}
+
+const _looks = <_Opt>[
+  _Opt('Normal', 'Warna asli'),
+  _Opt('Panas', 'Nuansa hangat, kemerahan'),
+  _Opt('Dingin', 'Nuansa sejuk, kebiruan'),
+  _Opt('Hitam putih', 'Tanpa warna'),
+];
+
+List<String> _atempo(double f) {
+  final out = <String>[];
+  if ((f - 1).abs() < .0005) return out;
+  var r = f;
+  while (r < 0.5) {
+    out.add('atempo=0.5');
+    r /= 0.5;
+  }
+  while (r > 2.0) {
+    out.add('atempo=2.0');
+    r /= 2.0;
+  }
+  out.add('atempo=${r.toStringAsFixed(4)}');
+  return out;
+}
+
+class EditSpec extends ChangeNotifier {
+  int style = 0;
+  double tempo = 1.0;
+  double semis = 0;
+  int look = 0;
+
+  bool get soundChanged =>
+      style != 0 || (tempo - 1).abs() > .001 || semis.abs() > .001;
+  bool get lookChanged => look != 0;
+  bool get changed => soundChanged || lookChanged;
+
+  /// Kecepatan total (gaya x tempo). Video dipercepat/diperlambat sama persis.
+  double get speed => _styles[style].speed * tempo;
+  double get pitch =>
+      _styles[style].pitch * math.pow(2, semis / 12).toDouble();
+
+  void update({int? style, double? tempo, double? semis, int? look}) {
+    if (style != null) this.style = style;
+    if (tempo != null) this.tempo = tempo;
+    if (semis != null) this.semis = semis;
+    if (look != null) this.look = look;
+    notifyListeners();
+  }
+
+  void resetTempo() {
+    tempo = 1.0;
+    semis = 0;
+    notifyListeners();
+  }
+
+  void resetAll() {
+    style = 0;
+    tempo = 1.0;
+    semis = 0;
+    look = 0;
+    notifyListeners();
+  }
+
+  /// Rantai filter audio: nada & kecepatan (asetrate + atempo), lalu efek gaya.
+  String? audioFilter() {
+    final st = _styles[style];
+    final parts = <String>[];
+    final pt = pitch;
+    final sp = speed;
+    if ((pt - 1).abs() > .0005 || (sp - 1).abs() > .0005) {
+      parts.add('aresample=44100');
+      if ((pt - 1).abs() > .0005) {
+        parts.add('asetrate=${(44100 * pt).round()}');
+        parts.add('aresample=44100');
+      }
+      parts.addAll(_atempo(sp / pt));
+    }
+    parts.addAll(st.fx);
+    return parts.isEmpty ? null : parts.join(',');
+  }
+
+  String? lookFilter() {
+    switch (look) {
+      case 1:
+        return 'colorbalance=rs=0.14:gs=0.03:bs=-0.14:rm=0.10:bm=-0.10,'
+            'eq=saturation=1.12';
+      case 2:
+        return 'colorbalance=rs=-0.12:bs=0.16:rm=-0.08:bm=0.12,'
+            'eq=saturation=1.05';
+      case 3:
+        return 'hue=s=0';
+      default:
+        return null;
+    }
   }
 }
 
@@ -330,11 +466,13 @@ class _ShellState extends State<Shell> {
       if (mounted) setState(() => _bg = TpBackdrop(now: DateTime.now()));
     });
     _Store.load().then((l) {
-      if (!mounted || l.isEmpty) return;
-      setState(() {
-        _items.addAll(l);
-        _buildPages();
-      });
+      if (mounted && l.isNotEmpty) {
+        setState(() {
+          _items.addAll(l);
+          _buildPages();
+        });
+      }
+      _scan();
     });
   }
 
@@ -354,7 +492,7 @@ class _ShellState extends State<Shell> {
       onOpen: _open,
     );
     _search = SearchPage(onOpenTikTok: _openTikTok);
-    _lib = LibraryPage(items: _items, onOpen: _open);
+    _lib = LibraryPage(items: _items, onOpen: _open, onRefresh: _scan);
   }
 
   void _saved(LibItem it) {
@@ -368,6 +506,59 @@ class _ShellState extends State<Shell> {
   }
 
   void _open(LibItem it) => openItemSheet(context, it);
+
+  /// Membaca isi folder Download/Toolpack (termasuk unduhan versi lama).
+  Future<void> _scan() async {
+    try {
+      final raw = await _native.invokeMethod<List<dynamic>>('scan');
+      if (raw == null) return;
+      final found = <LibItem>[];
+      for (final e in raw) {
+        final m = Map<String, dynamic>.from(e as Map);
+        final name = (m['name'] ?? '').toString();
+        final mime = (m['mime'] ?? '').toString();
+        final n = name.toLowerCase();
+        var kind = mime.startsWith('video')
+            ? 'video'
+            : (mime.startsWith('audio')
+                ? 'audio'
+                : (mime.startsWith('image') ? 'image' : ''));
+        if (kind.isEmpty) {
+          kind = (n.endsWith('.mp3') || n.endsWith('.m4a') || n.endsWith('.aac'))
+              ? 'audio'
+              : ((n.endsWith('.jpg') || n.endsWith('.jpeg') || n.endsWith('.png'))
+                  ? 'image'
+                  : 'video');
+        }
+        found.add(LibItem(
+          name: name,
+          path: (m['path'] ?? '').toString(),
+          uri: (m['uri'] ?? '').toString(),
+          kind: kind,
+          folder: (m['folder'] ?? '').toString(),
+          time: DateTime.fromMillisecondsSinceEpoch(
+              ((m['time'] ?? 0) as num).toInt()),
+        ));
+      }
+      final keys = {for (final f in found) '${f.folder}/${f.name}'};
+      final keep = [
+        for (final i in _items)
+          if (!keys.contains('${i.folder}/${i.name}') &&
+              File(i.path).existsSync())
+            i,
+      ];
+      final all = [...found, ...keep];
+      all.sort((a, b) => b.time.compareTo(a.time));
+      if (!mounted) return;
+      setState(() {
+        _items
+          ..clear()
+          ..addAll(all);
+        _buildPages();
+      });
+      _Store.save(_items);
+    } catch (_) {}
+  }
 
   void _openTikTok() {
     setState(() => _tab = 0);
@@ -427,6 +618,7 @@ class _ShellState extends State<Shell> {
         selectedIndex: _tab,
         onTabSelected: (i) {
           setState(() => _tab = i);
+          if (i == 2) _scan();
           _minimize.expand();
         },
         minimizeController: _minimize,
@@ -1512,181 +1704,131 @@ class _RgbLinePainter extends CustomPainter {
 }
 
 // ===========================================================================
-// Pustaka: pilih cara memutar (di aplikasi / aplikasi lain) + pemutar
+// Pustaka: pilih cara memutar (GlassDialog) + pemutar
 // ===========================================================================
 
+Future<File> _resolveItemFile(LibItem it) async {
+  if (it.path.isNotEmpty && await File(it.path).exists()) return File(it.path);
+  if (it.uri.isEmpty) throw Exception('File tidak ditemukan');
+  final p = await _native.invokeMethod<String>('cache', {
+    'uri': it.uri,
+    'name': it.name,
+  });
+  if (p == null) throw Exception('File tidak bisa dibaca');
+  return File(p);
+}
+
 Future<void> openItemSheet(BuildContext host, LibItem item) {
-  return showModalBottomSheet<void>(
+  return GlassDialog.show<void>(
     context: host,
-    backgroundColor: Colors.transparent,
-    barrierColor: const Color(0x99000000),
-    isScrollControlled: true,
-    builder: (_) => _ItemSheet(item: item, host: host),
+    barrierDismissible: true,
+    title: item.name,
+    message: 'Putar dengan',
+    actions: [
+      GlassDialogAction(
+        label: 'Putar di Toolbox',
+        isPrimary: true,
+        onPressed: () {
+          Navigator.of(host).pop();
+          _playInApp(host, item);
+        },
+      ),
+      GlassDialogAction(
+        label: 'Pilih aplikasi lain',
+        onPressed: () {
+          Navigator.of(host).pop();
+          _openExternal(host, item);
+        },
+      ),
+      GlassDialogAction(
+        label: 'Batal',
+        onPressed: () => Navigator.of(host).pop(),
+      ),
+    ],
   );
 }
 
-class _SheetFrame extends StatelessWidget {
-  const _SheetFrame({required this.child});
-  final Widget child;
+Future<void> _playInApp(BuildContext host, LibItem item) {
+  return GlassDialog.show<void>(
+    context: host,
+    title: item.name,
+    content: _MediaPlayer(
+      video: item.kind == 'video',
+      source: (_) => _resolveItemFile(item),
+    ),
+    actions: [
+      GlassDialogAction(
+        label: 'Tutup',
+        onPressed: () => Navigator.of(host).pop(),
+      ),
+    ],
+  );
+}
 
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-        child: CustomPaint(
-          foregroundPainter: _EdgePainter(32, 0),
-          child: Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: const Color(0xF2101114),
-              borderRadius: BorderRadius.circular(32),
-            ),
-            child: child,
-          ),
+Future<void> _openExternal(BuildContext host, LibItem item) async {
+  try {
+    await _native.invokeMethod<bool>('open', {
+      'uri': item.uri,
+      'mime': item.mime,
+    });
+  } catch (e) {
+    if (!host.mounted) return;
+    await GlassDialog.show<void>(
+      context: host,
+      title: 'Tidak bisa membuka',
+      message: '$e',
+      actions: [
+        GlassDialogAction(
+          label: 'Oke',
+          onPressed: () => Navigator.of(host).pop(),
         ),
-      ),
+      ],
     );
   }
 }
 
-class _ItemSheet extends StatefulWidget {
-  const _ItemSheet({required this.item, required this.host});
-  final LibItem item;
-  final BuildContext host;
+/// Pemutar sederhana (video / audio) untuk isi dialog.
+class _MediaPlayer extends StatefulWidget {
+  const _MediaPlayer({required this.source, required this.video});
+  final Future<File> Function(void Function(String) status) source;
+  final bool video;
 
   @override
-  State<_ItemSheet> createState() => _ItemSheetState();
+  State<_MediaPlayer> createState() => _MediaPlayerState();
 }
 
-class _ItemSheetState extends State<_ItemSheet> {
-  String _err = '';
-
-  Future<void> _external() async {
-    try {
-      await _native.invokeMethod<bool>('open', {
-        'uri': widget.item.uri,
-        'mime': widget.item.mime,
-      });
-      if (mounted) Navigator.of(context).pop();
-    } catch (e) {
-      if (mounted) setState(() => _err = 'Tidak bisa membuka: $e');
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final item = widget.item;
-    return _SheetFrame(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 52,
-                height: 52,
-                decoration: BoxDecoration(
-                  color: _w(.10),
-                  borderRadius: BorderRadius.circular(18),
-                ),
-                child: Icon(_kindIcon(item.kind), size: 26),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      item.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    Text(
-                      'Download/${item.folder}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: _muted, fontSize: 13),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const _Caption('Putar dengan'),
-          TpButton(
-            label: 'Putar di Toolbox',
-            icon: Icons.play_circle_rounded,
-            onTap: () {
-              Navigator.of(context).pop();
-              showModalBottomSheet<void>(
-                context: widget.host,
-                backgroundColor: Colors.transparent,
-                barrierColor: const Color(0x99000000),
-                isScrollControlled: true,
-                builder: (_) => _PlayerSheet(item: item),
-              );
-            },
-          ),
-          const SizedBox(height: 12),
-          TpButton(
-            label: 'Pilih aplikasi lain',
-            icon: Icons.open_in_new_rounded,
-            onTap: _external,
-          ),
-          TpReveal(
-            show: _err.isNotEmpty,
-            child: Padding(
-              padding: const EdgeInsets.only(top: 12, left: 4),
-              child: Text(_err, style: const TextStyle(color: _muted)),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _PlayerSheet extends StatefulWidget {
-  const _PlayerSheet({required this.item});
-  final LibItem item;
-
-  @override
-  State<_PlayerSheet> createState() => _PlayerSheetState();
-}
-
-class _PlayerSheetState extends State<_PlayerSheet> {
+class _MediaPlayerState extends State<_MediaPlayer> {
   VideoPlayerController? _c;
-  bool _ready = false;
+  String _msg = 'Menyiapkan...';
   String _err = '';
+  bool _ready = false;
 
   @override
   void initState() {
     super.initState();
-    _init();
+    _load();
   }
 
-  Future<void> _init() async {
+  Future<void> _load() async {
     try {
-      final f = File(widget.item.path);
-      if (!await f.exists()) {
-        throw Exception('File tidak ditemukan di ${widget.item.path}');
-      }
+      final f = await widget.source((m) {
+        if (mounted) setState(() => _msg = m);
+      });
+      if (!mounted) return;
       final c = VideoPlayerController.file(f);
       _c = c;
       await c.initialize();
+      if (!mounted) {
+        await c.dispose();
+        return;
+      }
       c.addListener(() {
         if (mounted) setState(() {});
       });
       await c.play();
       if (mounted) setState(() => _ready = true);
     } catch (e) {
-      if (mounted) setState(() => _err = 'Tidak bisa memutar di aplikasi: $e');
+      if (mounted) setState(() => _err = '$e');
     }
   }
 
@@ -1696,79 +1838,92 @@ class _PlayerSheetState extends State<_PlayerSheet> {
     super.dispose();
   }
 
+  Future<void> _toggle() async {
+    final c = _c;
+    if (c == null || !_ready) return;
+    if (c.value.isPlaying) {
+      await c.pause();
+    } else {
+      if (c.value.position >= c.value.duration) await c.seekTo(Duration.zero);
+      await c.play();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final item = widget.item;
     final v = _c?.value;
     final dur = (v?.duration.inMilliseconds ?? 0).toDouble();
     final pos = _cl((v?.position.inMilliseconds ?? 0).toDouble(), 0, dur);
     final playing = v?.isPlaying ?? false;
-    final isVideo = item.kind == 'video';
     var ratio = v?.aspectRatio ?? .56;
     if (ratio <= 0) ratio = .56;
 
-    return _SheetFrame(
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            item.name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 14),
-          if (isVideo && _ready)
+          if (widget.video && _ready)
             Center(
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 340),
+                constraints: const BoxConstraints(maxHeight: 300),
                 child: AspectRatio(
                   aspectRatio: ratio,
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(22),
-                    child: VideoPlayer(_c!),
+                    borderRadius: BorderRadius.circular(16),
+                    child: GestureDetector(
+                      onTap: _toggle,
+                      child: VideoPlayer(_c!),
+                    ),
                   ),
                 ),
               ),
             )
           else
             Container(
-              height: 130,
+              height: 110,
               decoration: BoxDecoration(
                 color: _w(.07),
-                borderRadius: BorderRadius.circular(22),
+                borderRadius: BorderRadius.circular(16),
               ),
               alignment: Alignment.center,
-              child: _err.isEmpty && !_ready
-                  ? const CircularProgressIndicator(strokeWidth: 2)
-                  : Icon(_kindIcon(item.kind), size: 56),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: _err.isNotEmpty
+                  ? Text(_err,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: _muted, fontSize: 13))
+                  : (_ready
+                      ? Icon(widget.video ? Icons.movie_rounded : Icons.music_note_rounded,
+                          size: 48)
+                      : Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            const SizedBox(height: 10),
+                            Text(_msg,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                    color: _muted, fontSize: 13)),
+                          ],
+                        )),
             ),
-          if (_err.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: Text(_err, style: const TextStyle(color: _muted)),
-            ),
-          const SizedBox(height: 6),
-          SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              activeTrackColor: Colors.white,
-              inactiveTrackColor: _w(.20),
-              thumbColor: Colors.white,
-              overlayColor: _w(.12),
-              trackHeight: 3,
-            ),
-            child: Slider(
-              value: pos,
-              min: 0,
-              max: dur <= 0 ? 1 : dur,
-              onChanged: dur <= 0
-                  ? null
-                  : (x) => _c?.seekTo(Duration(milliseconds: x.round())),
-            ),
+          const SizedBox(height: 10),
+          CupertinoSlider(
+            value: pos,
+            min: 0,
+            max: dur <= 0 ? 1 : dur,
+            activeColor: Colors.white,
+            onChanged: dur <= 0
+                ? null
+                : (x) => _c?.seekTo(Duration(milliseconds: x.round())),
           ),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -1779,24 +1934,14 @@ class _PlayerSheetState extends State<_PlayerSheet> {
               ],
             ),
           ),
-          const SizedBox(height: 12),
-          TpButton(
-            label: playing ? 'Jeda' : 'Putar',
-            icon: playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-            onTap: _ready
-                ? () {
-                    if (playing) {
-                      _c?.pause();
-                    } else {
-                      _c?.play();
-                    }
-                  }
-                : null,
-          ),
-          const SizedBox(height: 12),
-          TpButton(
-            label: 'Tutup',
-            onTap: () => Navigator.of(context).pop(),
+          Center(
+            child: IconButton(
+              iconSize: 46,
+              onPressed: _ready ? _toggle : null,
+              icon: Icon(playing
+                  ? Icons.pause_circle_filled_rounded
+                  : Icons.play_circle_fill_rounded),
+            ),
           ),
         ],
       ),
@@ -2135,9 +2280,15 @@ class _SearchPageState extends State<SearchPage> {
 }
 
 class LibraryPage extends StatelessWidget {
-  const LibraryPage({super.key, required this.items, required this.onOpen});
+  const LibraryPage({
+    super.key,
+    required this.items,
+    required this.onOpen,
+    required this.onRefresh,
+  });
   final List<LibItem> items;
   final void Function(LibItem item) onOpen;
+  final Future<void> Function() onRefresh;
 
   @override
   Widget build(BuildContext context) {
@@ -2145,13 +2296,24 @@ class LibraryPage extends StatelessWidget {
       primary: false,
       padding: _pagePadding(context),
       children: [
-        const TpAppear(child: _Title('Pustaka')),
+        TpAppear(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Expanded(child: _Title('Pustaka')),
+              GlassIconButton(
+                icon: const Icon(Icons.refresh_rounded),
+                onPressed: () => onRefresh(),
+              ),
+            ],
+          ),
+        ),
         const TpAppear(
           delay: 60,
           child: Padding(
             padding: EdgeInsets.only(bottom: 12),
             child: Text(
-              'Ketuk untuk memilih cara memutar',
+              'Isi folder Download/Toolpack. Ketuk untuk memilih cara memutar.',
               style: TextStyle(color: _muted),
             ),
           ),
@@ -2208,7 +2370,7 @@ class MePage extends StatelessWidget {
             child: Column(
               children: [
                 ListTile(
-                  title: Text('Toolbox v1.4 (Flutter native)'),
+                  title: Text('Toolbox v1.5 (Flutter native)'),
                   subtitle:
                       Text('Tanpa WebView, tanpa HTML. UI digambar Flutter.'),
                 ),
@@ -2228,8 +2390,179 @@ class MePage extends StatelessWidget {
 }
 
 // ===========================================================================
-// TikTok downloader (API tikwm) + FFmpeg
+// TikTok downloader (API tikwm) + menu edit (widget liquid glass dari paket)
 // ===========================================================================
+
+/// Judul opsi + tombol ⋮ (GlassPullDownButton) di sisi kanan.
+class _OptionHeader extends StatelessWidget {
+  const _OptionHeader({required this.text, required this.items});
+  final String text;
+  final List<Widget> items;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(6, 10, 0, 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              text.toUpperCase(),
+              style: const TextStyle(
+                color: _muted,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 1.1,
+              ),
+            ),
+          ),
+          GlassPullDownButton(
+            icon: const Icon(Icons.more_vert_rounded),
+            buttonWidth: 40,
+            buttonHeight: 40,
+            menuWidth: 270,
+            items: items,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Isi dialog "Gaya suara": daftar pilihan + centang, teks sesuai desain.
+class _StyleList extends StatelessWidget {
+  const _StyleList({required this.edit});
+  final EditSpec edit;
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.of(context).size.height * .5,
+      ),
+      child: SingleChildScrollView(
+        child: AnimatedBuilder(
+          animation: edit,
+          builder: (context, _) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < _styles.length; i++)
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    edit.update(style: i);
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    decoration: BoxDecoration(
+                      border: Border(
+                        top: BorderSide(color: _w(.10)),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 34,
+                          child: edit.style == i
+                              ? const Icon(Icons.check_rounded, size: 22)
+                              : null,
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _styles[i].name,
+                                style: const TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                _styles[i].desc,
+                                style: const TextStyle(
+                                  fontSize: 13.5,
+                                  color: _muted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Isi dialog "Tempo dan nada": dua slider.
+class _TempoBody extends StatelessWidget {
+  const _TempoBody({required this.edit});
+  final EditSpec edit;
+
+  Widget _label(String a, String b) => Padding(
+        padding: const EdgeInsets.only(top: 6, bottom: 2),
+        child: Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(
+                text: '$a ',
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              TextSpan(text: b, style: const TextStyle(fontSize: 17)),
+            ],
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: edit,
+      builder: (context, _) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _label('Tempo', '${edit.tempo.toStringAsFixed(2)}×'),
+          SizedBox(
+            width: double.infinity,
+            child: CupertinoSlider(
+              value: edit.tempo,
+              min: 0.5,
+              max: 2.0,
+              divisions: 30,
+              activeColor: Colors.white,
+              onChanged: (v) => edit.update(tempo: v),
+            ),
+          ),
+          const SizedBox(height: 8),
+          _label('Nada', '${edit.semis.round()} semiton'),
+          SizedBox(
+            width: double.infinity,
+            child: CupertinoSlider(
+              value: edit.semis,
+              min: -12,
+              max: 12,
+              divisions: 24,
+              activeColor: Colors.white,
+              onChanged: (v) => edit.update(semis: v),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 class TikTokCard extends StatefulWidget {
   const TikTokCard({super.key, required this.onSaved});
@@ -2242,6 +2575,8 @@ class TikTokCard extends StatefulWidget {
 class _TikTokCardState extends State<TikTokCard> {
   final _url = TextEditingController();
   final _wmText = TextEditingController();
+  final EditSpec _edit = EditSpec();
+  final Map<String, File> _cache = {};
 
   bool _open = false;
   bool _checking = false;
@@ -2262,12 +2597,24 @@ class _TikTokCardState extends State<TikTokCard> {
     return _wm == 2 && _wmText.text.trim().isNotEmpty;
   }
 
+  @override
+  void initState() {
+    super.initState();
+    _edit.addListener(_onEdit);
+  }
+
+  void _onEdit() {
+    if (mounted) setState(() {});
+  }
+
   void expand() {
     if (!_open) setState(() => _open = true);
   }
 
   @override
   void dispose() {
+    _edit.removeListener(_onEdit);
+    _edit.dispose();
     _url.dispose();
     _wmText.dispose();
     super.dispose();
@@ -2278,12 +2625,18 @@ class _TikTokCardState extends State<TikTokCard> {
     return s.startsWith('/') ? 'https://www.tikwm.com$s' : s;
   }
 
+  String _id() => (_d?['id'] ?? 'x').toString();
+
+  // ------------------------------------------------------------------ cek
+
   Future<void> _check() async {
     final u = _url.text.trim();
     if (u.isEmpty) {
       setState(() => _status = 'Masukkan link dulu.');
       return;
     }
+    _edit.resetAll();
+    _cache.clear();
     setState(() {
       _checking = true;
       _progress = null;
@@ -2317,6 +2670,8 @@ class _TikTokCardState extends State<TikTokCard> {
     }
   }
 
+  // ------------------------------------------------------------ unduh/cache
+
   Future<File> _fetchTo(String url, String name) async {
     if (url.isEmpty) throw Exception('Link media kosong');
     final client = http.Client();
@@ -2333,7 +2688,7 @@ class _TikTokCardState extends State<TikTokCard> {
       await for (final chunk in res.stream) {
         sink.add(chunk);
         got += chunk.length;
-        if (total > 0 && mounted) {
+        if (total > 0 && mounted && _downloading) {
           final p = got / total;
           if ((p - (_progress ?? 0)).abs() >= .01) {
             setState(() => _progress = p);
@@ -2347,16 +2702,13 @@ class _TikTokCardState extends State<TikTokCard> {
     }
   }
 
-  Future<String> _fontPath() async {
-    final dir = await getTemporaryDirectory();
-    final f = File('${dir.path}/wm.ttf');
-    if (!await f.exists()) {
-      final data = await rootBundle.load('assets/fonts/wm.ttf');
-      await f.writeAsBytes(
-        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-      );
-    }
-    return f.path;
+  Future<File> _cached(String key, String url, String name) async {
+    final k = '${_id()}-$key';
+    final hit = _cache[k];
+    if (hit != null && await hit.exists()) return hit;
+    final f = await _fetchTo(url, name);
+    _cache[k] = f;
+    return f;
   }
 
   Future<void> _ffmpeg(List<String> args) async {
@@ -2367,6 +2719,210 @@ class _TikTokCardState extends State<TikTokCard> {
       final tail = out.length > 240 ? out.substring(out.length - 240) : out;
       throw Exception('FFmpeg gagal: $tail');
     }
+  }
+
+  Future<Size> _videoSize(File f) async {
+    final c = VideoPlayerController.file(f);
+    try {
+      await c.initialize();
+      return c.value.size;
+    } finally {
+      await c.dispose();
+    }
+  }
+
+  /// Watermark teks digambar di Flutter menjadi PNG, lalu ditempel FFmpeg.
+  Future<File> _wmPng(String text, Size size) async {
+    final base = size.shortestSide <= 0 ? 720.0 : size.shortestSide;
+    final fs = math.max(24.0, base * .045);
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: const Color(0xE6FFFFFF),
+          fontSize: fs,
+          fontWeight: FontWeight.w800,
+          shadows: const [
+            Shadow(color: Color(0xB3000000), blurRadius: 4, offset: Offset(2, 2)),
+          ],
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    const pad = 8.0;
+    final w = (tp.width + pad * 2).ceil();
+    final h = (tp.height + pad * 2).ceil();
+    final rec = ui.PictureRecorder();
+    final canvas = Canvas(rec);
+    tp.paint(canvas, const Offset(pad, pad));
+    final img = await rec.endRecording().toImage(w, h);
+    final data = await img.toByteData(format: ui.ImageByteFormat.png);
+    final dir = await getTemporaryDirectory();
+    final f = File('${dir.path}/wm-${DateTime.now().millisecondsSinceEpoch}.png');
+    await f.writeAsBytes(data!.buffer.asUint8List());
+    return f;
+  }
+
+  // ----------------------------------------------------------- proses edit
+
+  /// Membuat file hasil edit. preview = true: hanya 12 detik pertama, kecil.
+  Future<void> _produce(
+    String out, {
+    required bool preview,
+    void Function(String)? status,
+  }) async {
+    final d = _d!;
+    final id = _id();
+    final e = _edit;
+    final af = e.audioFilter();
+    final look = e.lookFilter();
+    final speed = e.speed;
+    final lim = preview ? <String>['-t', '12'] : <String>[];
+    void st(String m) => status?.call(m);
+
+    if (_mode == 1) {
+      st('Menyiapkan musik...');
+      final music = await _cached('m', _abs(d['music']), 'music-$id.mp3');
+      st('Memproses suara (FFmpeg)...');
+      await _ffmpeg([
+        '-y',
+        '-i',
+        music.path,
+        '-vn',
+        if (af != null) ...['-af', af],
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        ...lim,
+        out,
+      ]);
+      return;
+    }
+
+    if (_mode == 2) {
+      st('Menyiapkan cover & musik...');
+      final cover = await _cached('c', _abs(d['cover']), 'cover-$id.jpg');
+      final music = await _cached('m', _abs(d['music']), 'music-$id.mp3');
+      st('Menggabungkan (FFmpeg)...');
+      final vf = <String>[
+        if (look != null) look,
+        'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+      ];
+      await _ffmpeg([
+        '-y',
+        '-loop',
+        '1',
+        '-framerate',
+        '2',
+        '-i',
+        cover.path,
+        '-i',
+        music.path,
+        '-vf',
+        vf.join(','),
+        '-c:v',
+        'libx264',
+        '-tune',
+        'stillimage',
+        '-preset',
+        'ultrafast',
+        '-crf',
+        preview ? '30' : '28',
+        '-pix_fmt',
+        'yuv420p',
+        '-r',
+        '24',
+        if (af != null) ...['-af', af],
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-shortest',
+        ...lim,
+        out,
+      ]);
+      return;
+    }
+
+    // Video
+    final tiktokWm = _wm == 1;
+    st('Menyiapkan video...');
+    final video = await _cached(
+      tiktokWm ? 'wv' : 'v',
+      tiktokWm ? _abs(d['wmplay']) : _abs(d['hdplay'] ?? d['play']),
+      tiktokWm ? 'wm-$id.mp4' : 'in-$id.mp4',
+    );
+    final post = <String>[
+      if ((speed - 1).abs() > .0005) 'setpts=PTS/${speed.toStringAsFixed(4)}',
+      if (preview) 'scale=-2:480',
+    ];
+    final customWm = _wm == 2 && _wmText.text.trim().isNotEmpty;
+    final needsVideo = look != null || customWm || post.isNotEmpty;
+    final vArgs = needsVideo
+        ? [
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-crf',
+            preview ? '30' : '24',
+            '-pix_fmt',
+            'yuv420p',
+          ]
+        : ['-c:v', 'copy'];
+    final aArgs = af != null
+        ? ['-af', af, '-c:a', 'aac', '-b:a', '192k']
+        : ['-c:a', 'copy'];
+
+    if (customWm) {
+      st('Membuat watermark...');
+      final size = await _videoSize(video);
+      final png = await _wmPng(_wmText.text.trim(), size);
+      final pre = look ?? 'null';
+      final fc = '[0:v]$pre[a];[a][1:v]overlay=W-w-28:H-h-40[b];'
+          '[b]${post.isEmpty ? 'null' : post.join(',')}[v]';
+      st('Memproses (FFmpeg)...');
+      await _ffmpeg([
+        '-y',
+        '-i',
+        video.path,
+        '-i',
+        png.path,
+        '-filter_complex',
+        fc,
+        '-map',
+        '[v]',
+        '-map',
+        '0:a?',
+        ...vArgs,
+        ...aArgs,
+        ...lim,
+        out,
+      ]);
+    } else {
+      final vf = <String>[if (look != null) look, ...post];
+      st('Memproses (FFmpeg)...');
+      await _ffmpeg([
+        '-y',
+        '-i',
+        video.path,
+        if (vf.isNotEmpty) ...['-vf', vf.join(',')],
+        ...vArgs,
+        ...aArgs,
+        ...lim,
+        out,
+      ]);
+    }
+  }
+
+  Future<File> _renderPreview(void Function(String) status) async {
+    final tmp = await getTemporaryDirectory();
+    final ext = _mode == 1 ? 'm4a' : 'mp4';
+    final out =
+        '${tmp.path}/preview-${DateTime.now().millisecondsSinceEpoch}.$ext';
+    await _produce(out, preview: true, status: status);
+    return File(out);
   }
 
   Future<LibItem> _save(
@@ -2394,7 +2950,7 @@ class _TikTokCardState extends State<TikTokCard> {
   Future<void> _download() async {
     final d = _d;
     if (d == null || !_canDownload) return;
-    final id = (d['id'] ?? DateTime.now().millisecondsSinceEpoch).toString();
+    final id = _id();
     setState(() {
       _downloading = true;
       _progress = 0;
@@ -2402,101 +2958,57 @@ class _TikTokCardState extends State<TikTokCard> {
     });
     try {
       final tmp = await getTemporaryDirectory();
+      final customWm = _mode == 0 && _wm == 2;
+      final edited = _mode == 2 ||
+          _edit.soundChanged ||
+          (_mode != 1 && _edit.lookChanged) ||
+          customWm;
       final LibItem item;
-      if (_mode == 0 && _wm == 2) {
-        // Video + watermark custom (teks) lewat FFmpeg.
-        final inF = await _fetchTo(_abs(d['hdplay'] ?? d['play']), 'in-$id.mp4');
-        if (mounted) {
-          setState(() {
-            _progress = null;
-            _status = 'Memasang watermark (FFmpeg)...';
-          });
-        }
-        final font = await _fontPath();
-        final txt = File('${tmp.path}/wm-$id.txt');
-        await txt.writeAsString(_wmText.text.trim());
-        final name = 'tiktok-custom-$id.mp4';
-        final out = '${tmp.path}/$name';
-        await _ffmpeg([
-          '-y',
-          '-i',
-          inF.path,
-          '-vf',
-          'drawtext=fontfile=$font:textfile=${txt.path}:fontcolor=white@0.85:'
-              'fontsize=h/24:x=w-tw-28:y=h-th-40:shadowcolor=black@0.7:'
-              'shadowx=2:shadowy=2',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'ultrafast',
-          '-crf',
-          '24',
-          '-pix_fmt',
-          'yuv420p',
-          '-c:a',
-          'copy',
-          out,
-        ]);
-        item = await _save(
-            File(out), 'Toolpack/TikTok/Video', name, 'video/mp4', 'video');
-      } else if (_mode == 0) {
-        final wm = _wm == 1;
-        final src = wm ? _abs(d['wmplay']) : _abs(d['hdplay'] ?? d['play']);
-        final name = wm ? 'tiktok-wm-$id.mp4' : 'tiktok-$id.mp4';
-        final f = await _fetchTo(src, name);
+
+      if (_mode == 0 && !edited) {
+        final tiktokWm = _wm == 1;
+        final src =
+            tiktokWm ? _abs(d['wmplay']) : _abs(d['hdplay'] ?? d['play']);
+        final name = tiktokWm ? 'tiktok-wm-$id.mp4' : 'tiktok-$id.mp4';
+        final f = await _cached(tiktokWm ? 'wv' : 'v', src, name);
         item = await _save(
             f, 'Toolpack/TikTok/Video', name, 'video/mp4', 'video');
-      } else if (_mode == 1) {
+      } else if (_mode == 1 && !edited) {
         final name = 'tiktok-$id.mp3';
-        final f = await _fetchTo(_abs(d['music']), name);
+        final f = await _cached('m', _abs(d['music']), name);
         item = await _save(
             f, 'Toolpack/TikTok/Musik', name, 'audio/mpeg', 'audio');
       } else {
-        // Cover + Musik -> satu video (gambar diam + audio) lewat FFmpeg.
-        final cover = await _fetchTo(_abs(d['cover']), 'cover-$id.jpg');
-        _progress = 0;
-        final music = await _fetchTo(_abs(d['music']), 'music-$id.mp3');
-        if (mounted) {
-          setState(() {
-            _progress = null;
-            _status = 'Menggabungkan cover + musik (FFmpeg)...';
-          });
-        }
-        final name = 'tiktok-$id-cover-musik.mp4';
+        final name = _mode == 1
+            ? 'tiktok-$id-edit.m4a'
+            : (_mode == 2
+                ? 'tiktok-$id-cover-musik.mp4'
+                : 'tiktok-$id-edit.mp4');
         final out = '${tmp.path}/$name';
-        await _ffmpeg([
-          '-y',
-          '-loop',
-          '1',
-          '-framerate',
-          '2',
-          '-i',
-          cover.path,
-          '-i',
-          music.path,
-          '-c:v',
-          'libx264',
-          '-tune',
-          'stillimage',
-          '-preset',
-          'ultrafast',
-          '-crf',
-          '28',
-          '-vf',
-          'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-          '-pix_fmt',
-          'yuv420p',
-          '-r',
-          '24',
-          '-c:a',
-          'aac',
-          '-b:a',
-          '192k',
-          '-shortest',
+        await _produce(
           out,
-        ]);
-        item = await _save(File(out), 'Toolpack/TikTok/Cover-Musik', name,
-            'video/mp4', 'video');
+          preview: false,
+          status: (m) {
+            if (mounted) {
+              setState(() {
+                _progress = null;
+                _status = m;
+              });
+            }
+          },
+        );
+        final sub = _mode == 1
+            ? 'Toolpack/TikTok/Musik'
+            : (_mode == 2
+                ? 'Toolpack/TikTok/Cover-Musik'
+                : 'Toolpack/TikTok/Video');
+        item = await _save(
+          File(out),
+          sub,
+          name,
+          _mode == 1 ? 'audio/mp4' : 'video/mp4',
+          _mode == 1 ? 'audio' : 'video',
+        );
       }
       widget.onSaved(item);
       if (mounted) setState(() => _status = 'Selesai ✓ Download/${item.folder}');
@@ -2511,6 +3023,147 @@ class _TikTokCardState extends State<TikTokCard> {
       }
     }
   }
+
+  // ------------------------------------------------------------- menu & dialog
+
+  void _later(VoidCallback fn) {
+    Future.delayed(const Duration(milliseconds: 260), () {
+      if (mounted) fn();
+    });
+  }
+
+  String _tempoText() {
+    final t = _edit.tempo.toStringAsFixed(1).replaceAll('.', ',');
+    if (_edit.semis.abs() < .01) return '$t×';
+    final n = _edit.semis.round();
+    return '$t× · ${n > 0 ? '+' : ''}$n';
+  }
+
+  String _soundSummary() => _edit.soundChanged
+      ? '${_styles[_edit.style].name} · ${_tempoText()}'
+      : 'Normal';
+
+  void _showPreview() {
+    if (_d == null) return;
+    GlassDialog.show<void>(
+      context: context,
+      title: 'Pratinjau',
+      content: _MediaPlayer(
+        video: _mode != 1,
+        source: _renderPreview,
+      ),
+      actions: [
+        GlassDialogAction(
+          label: 'Tutup',
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      ],
+    );
+  }
+
+  void _showStyleDialog() {
+    GlassDialog.show<void>(
+      context: context,
+      barrierDismissible: true,
+      title: 'Gaya suara',
+      content: _StyleList(edit: _edit),
+      actions: [
+        GlassDialogAction(
+          label: 'Oke',
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      ],
+    );
+  }
+
+  void _showTempoDialog() {
+    GlassDialog.show<void>(
+      context: context,
+      barrierDismissible: true,
+      title: 'Tempo dan nada',
+      content: _TempoBody(edit: _edit),
+      actions: [
+        GlassDialogAction(label: 'Atur ulang', onPressed: _edit.resetTempo),
+        GlassDialogAction(
+          label: 'Oke',
+          isPrimary: true,
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      ],
+    );
+  }
+
+  /// Isi menu ⋮: Pratinjau di atas, lalu menu Video dan menu Suara.
+  List<Widget> _menuItems({required bool showVideo}) {
+    final e = _edit;
+    return [
+      GlassMenuItem(
+        title: 'Pratinjau',
+        subtitle: 'Dengar hasil edit',
+        icon: const Icon(Icons.play_circle_outline_rounded),
+        onTap: () => _later(_showPreview),
+      ),
+      const GlassMenuDivider(),
+      if (showVideo)
+        GlassMenuItem(
+          title: 'Video',
+          subtitle: _looks[e.look].name,
+          icon: const Icon(Icons.movie_outlined),
+          onTap: () {},
+          submenu: [
+            for (var i = 0; i < _looks.length; i++)
+              GlassMenuItem(
+                title: _looks[i].name,
+                subtitle: _looks[i].desc,
+                trailing: e.look == i ? const Icon(Icons.check_rounded) : null,
+                onTap: () => e.update(look: i),
+              ),
+          ],
+        ),
+      GlassMenuItem(
+        title: 'Suara',
+        subtitle: _soundSummary(),
+        icon: const Icon(Icons.graphic_eq_rounded),
+        onTap: () {},
+        submenu: [
+          GlassMenuItem(
+            title: 'Gaya suara',
+            subtitle: _styles[e.style].name,
+            icon: const Icon(Icons.auto_awesome_rounded),
+            onTap: () => _later(_showStyleDialog),
+          ),
+          GlassMenuItem(
+            title: 'Tempo dan nada',
+            subtitle: _tempoText(),
+            icon: const Icon(Icons.speed_rounded),
+            onTap: () => _later(_showTempoDialog),
+          ),
+        ],
+      ),
+    ];
+  }
+
+  Widget _editSummary({required bool showVideo}) {
+    final e = _edit;
+    final parts = <String>[
+      if (e.style != 0) _styles[e.style].name,
+      if ((e.tempo - 1).abs() > .001) '${e.tempo.toStringAsFixed(2)}×',
+      if (e.semis.abs() > .001) '${e.semis.round()} semiton',
+      if (showVideo && e.look != 0) _looks[e.look].name,
+    ];
+    return TpReveal(
+      show: parts.isNotEmpty,
+      child: Padding(
+        padding: const EdgeInsets.only(left: 6, bottom: 8),
+        child: Text(
+          'Edit: ${parts.join(' · ')}',
+          style: const TextStyle(color: Color(0xFFC9CBD2), fontSize: 13),
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------------ UI
 
   Widget _header() {
     return TpPressable(
@@ -2643,12 +3296,17 @@ class _TikTokCardState extends State<TikTokCard> {
                     if (i != 0) _wm = -1;
                   }),
                 ),
+                // Video: opsi watermark + menu ⋮ (Pratinjau, Video, Suara)
                 TpReveal(
                   show: _mode == 0,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const _Caption('Opsi video · watermark'),
+                      _OptionHeader(
+                        text: 'Opsi video · watermark',
+                        items: _menuItems(showVideo: true),
+                      ),
+                      _editSummary(showVideo: true),
                       TpChoice(
                         labels: const ['Tanpa', 'TikTok', 'Custom'],
                         index: _wm,
@@ -2668,13 +3326,32 @@ class _TikTokCardState extends State<TikTokCard> {
                     ],
                   ),
                 ),
+                // Musik: hanya menu Suara
                 TpReveal(
-                  show: _mode == 2,
-                  child: const Column(
+                  show: _mode == 1,
+                  child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _Caption('Opsi cover'),
-                      Padding(
+                      _OptionHeader(
+                        text: 'Opsi musik',
+                        items: _menuItems(showVideo: false),
+                      ),
+                      _editSummary(showVideo: false),
+                    ],
+                  ),
+                ),
+                // Cover + musik: menu Video (warna cover) dan Suara
+                TpReveal(
+                  show: _mode == 2,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _OptionHeader(
+                        text: 'Opsi cover',
+                        items: _menuItems(showVideo: true),
+                      ),
+                      _editSummary(showVideo: true),
+                      const Padding(
                         padding: EdgeInsets.only(left: 6),
                         child: Text(
                           'Cover asli digabung dengan musik menjadi satu video.',
