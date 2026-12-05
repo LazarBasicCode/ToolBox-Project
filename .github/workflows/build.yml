@@ -1,23 +1,36 @@
 name: Build APK
 on:
-  push:
   workflow_dispatch:
+  push:
+    branches: [main]
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
-      - run: npm install
-      - run: npx cap sync android
-      - run: chmod +x android/gradlew && cd android && ./gradlew assembleDebug
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Pastikan file project lengkap
+        run: |
+          test -f lib/main.dart || (echo "lib/main.dart HILANG" && ls -R && exit 1)
+          grep -q liquid_glass_widgets pubspec.yaml || (echo "pubspec.yaml salah" && exit 1)
+          grep -q "Flutter native" lib/main.dart || (echo "main.dart bukan versi terbaru" && exit 1)
+      - name: Buat folder android
+        run: flutter create --platforms=android --org com.toolbox --project-name toolbox_app .
+      - name: Izin internet dan simpan galeri
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>\n    <application#' $M
+          sed -i 's#android:label="[^"]*"#android:label="Toolbox"#' $M
+      - run: flutter pub get
+      - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
-          name: ToolBox-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: toolbox-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
