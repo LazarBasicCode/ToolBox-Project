@@ -25,6 +25,31 @@ jobs:
           grep -q "Flutter native" lib/main.dart || (echo "main.dart bukan versi terbaru" && exit 1)
       - name: Buat folder android
         run: flutter create --platforms=android --org com.toolbox --project-name toolbox_app .
+      - name: Matikan lint vital (bug lint di plugin pihak ketiga)
+        run: |
+          if [ -f android/build.gradle.kts ]; then
+            cat >> android/build.gradle.kts <<'EOF'
+
+          subprojects {
+              tasks.configureEach {
+                  if (name.startsWith("lintVital")) {
+                      enabled = false
+                  }
+              }
+          }
+          EOF
+          elif [ -f android/build.gradle ]; then
+            cat >> android/build.gradle <<'EOF'
+
+          subprojects {
+              tasks.configureEach { t ->
+                  if (t.name.startsWith("lintVital")) {
+                      t.enabled = false
+                  }
+              }
+          }
+          EOF
+          fi
       - name: Izin internet, nama app, kode simpan ke Download
         run: |
           M=android/app/src/main/AndroidManifest.xml
