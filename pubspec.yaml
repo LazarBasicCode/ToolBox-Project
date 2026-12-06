@@ -15,6 +15,7 @@ dependencies:
   cupertino_icons: ^1.0.8
   video_player: ^2.9.2
   audioplayers: ^6.0.0
+  image_picker: ^1.1.2
   ffmpeg_kit_flutter_new_min_gpl: ^2.6.3
 
 flutter:

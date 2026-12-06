@@ -28,3 +28,5 @@ Download/Toolpack/TikTok/Cover-Musik
 - Pemutar audio memakai audioplayers (MediaPlayer Android), video memakai video_player.
 - Border kaca digambar oleh _EdgePainter: sisi lurus abu terang, lengkungan memudar ke hitam di tengah.
 - Api beranda: ubah kMonoFlame di main.dart menjadi false untuk api oranye.
+
+- Kartu musik ala iPhone (khusus audio): tekan lama / ketuk audio -> "Buat kartu". Pilih gambar (diatur 1:1), isi nama musik, penulis, watermark -> video 720x1280 dengan latar blur dari gambar, judul bergerak bila panjang, bar equalizer dihitung dari lagu, progress & waktu berjalan. Hasil di Download/Toolpack/Kartu.

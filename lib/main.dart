@@ -2,17 +2,19 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter;
 
 import 'package:audioplayers/audioplayers.dart' as ap;
 import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_kit.dart';
 import 'package:flutter/cupertino.dart' show CupertinoSlider;
-import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
@@ -603,6 +605,7 @@ class _ShellState extends State<Shell> {
   void initState() {
     super.initState();
     _queueOf = () => _items;
+    _savedHook = _saved;
     _buildPages();
     _clock = Timer.periodic(const Duration(minutes: 10), (_) {
       if (mounted) setState(() => _bg = TpBackdrop(now: DateTime.now()));
@@ -1926,6 +1929,10 @@ bool _playerOpen = false;
 bool _menuOpen = false;
 bool _editorOpen = false;
 bool _restoreOpen = false;
+bool _cardOpen = false;
+
+/// Diisi Shell: dipanggil saat sebuah file baru disimpan (mis. hasil kartu).
+void Function(LibItem item)? _savedHook;
 
 /// Diisi Shell: daftar unduhan terkini, dipakai untuk antrean putar otomatis.
 List<LibItem> Function()? _queueOf;
@@ -1947,6 +1954,16 @@ Future<void> openItemSheet(BuildContext host, LibItem item) {
           _after(() => _playInApp(host, item));
         },
       ),
+      if (item.kind == 'audio')
+        GlassDialogAction(
+          label: 'Buat kartu',
+          onPressed: () {
+            Navigator.of(host).pop();
+            _after(() {
+              if (host.mounted) openCardMaker(host, item);
+            });
+          },
+        ),
       GlassDialogAction(
         label: 'Pilih aplikasi lain',
         onPressed: () {
@@ -2466,6 +2483,16 @@ Future<void> _showItemMenu(
             _after(() => onEdit(item));
           },
         ),
+      if (item.kind == 'audio')
+        GlassDialogAction(
+          label: 'Buat kartu',
+          onPressed: () {
+            Navigator.of(host).pop();
+            _after(() {
+              if (host.mounted) openCardMaker(host, item);
+            });
+          },
+        ),
       if (media && _Bk.has(item.uri))
         GlassDialogAction(
           label: 'Kembalikan ke asli',
@@ -2979,6 +3006,807 @@ class _EditorBody extends StatelessWidget {
       ),
     );
   }
+}
+
+// ===========================================================================
+// Kartu musik ala iPhone (khusus audio)
+// Gambar 1:1 + nama musik + penulis + watermark -> video 720x1280.
+// Latar = gambar di-zoom & di-blur. Judul panjang bergerak (marquee), bar
+// equalizer dihitung dari lagunya, progress & waktu berjalan.
+// ===========================================================================
+
+const int _cW = 720, _cH = 1280, _cFps = 24;
+const double _cardX = 62, _cardY = 120, _cardW = 596, _cardH = 1000;
+const double _coverX = 102, _coverY = 160, _coverS = 516;
+const double _titleX = 102, _titleY = 700, _titleW = 438, _titleH = 56;
+const int _eqW = 72, _eqH = 44;
+const double _eqX = 546, _eqY = 706;
+const double _artistY = 762;
+const double _progX = 102, _progY = 840, _progW = 516, _progH = 8;
+const double _timeY = 858, _timeW = 516, _timeH = 34;
+const double _ctrlY = 950;
+const double _volY = 1018;
+const double _pillY = 1082;
+const double _marqueeSpeed = 50; // piksel per detik
+
+String _cardWmMemo = '';
+
+Future<Uint8List> _pngOf(int w, int h, void Function(Canvas c) draw) async {
+  final rec = ui.PictureRecorder();
+  final canvas = Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+  draw(canvas);
+  final img = await rec.endRecording().toImage(w, h);
+  final data = await img.toByteData(format: ui.ImageByteFormat.png);
+  img.dispose();
+  return data!.buffer.asUint8List();
+}
+
+TextPainter _tpOne(
+  String text,
+  double size,
+  FontWeight weight,
+  Color color, {
+  double? maxWidth,
+}) {
+  final tp = TextPainter(
+    text: TextSpan(
+      text: text,
+      style: TextStyle(
+        fontSize: size,
+        fontWeight: weight,
+        color: color,
+        height: 1.1,
+      ),
+    ),
+    textDirection: TextDirection.ltr,
+    maxLines: 1,
+    ellipsis: maxWidth == null ? null : '\u2026',
+  );
+  tp.layout(maxWidth: maxWidth ?? double.infinity);
+  return tp;
+}
+
+String _mmss(int s) => '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
+
+/// Memotong gambar 1:1 persis seperti yang terlihat di kotak pengatur.
+Future<ui.Image> _cropSquare(
+  ui.Image img,
+  Matrix4 m,
+  double viewS,
+  double k,
+  int out,
+) async {
+  // Matriks InteractiveViewer = skala + geser. Titik layar -> titik gambar:
+  // (titik - geser) / skala, lalu bagi k untuk jadi piksel gambar asli.
+  final sc = m.getMaxScaleOnAxis();
+  final tr = m.getTranslation();
+  final ax = (0 - tr.x) / sc;
+  final ay = (0 - tr.y) / sc;
+  final bx = (viewS - tr.x) / sc;
+  final iw = img.width.toDouble();
+  final ih = img.height.toDouble();
+  final sz = math.min((bx - ax) / k, math.min(iw, ih));
+  final l = (ax / k).clamp(0.0, iw - sz).toDouble();
+  final t = (ay / k).clamp(0.0, ih - sz).toDouble();
+  final rec = ui.PictureRecorder();
+  final canvas = Canvas(rec);
+  canvas.drawImageRect(
+    img,
+    Rect.fromLTWH(l, t, sz, sz),
+    Rect.fromLTWH(0, 0, out.toDouble(), out.toDouble()),
+    Paint()..filterQuality = FilterQuality.high,
+  );
+  return rec.endRecording().toImage(out, out);
+}
+
+void _drawSpeaker(Canvas c, Offset o, Color color, {bool waves = false}) {
+  final p = Path()
+    ..moveTo(o.dx, o.dy - 6)
+    ..lineTo(o.dx + 8, o.dy - 6)
+    ..lineTo(o.dx + 17, o.dy - 14)
+    ..lineTo(o.dx + 17, o.dy + 14)
+    ..lineTo(o.dx + 8, o.dy + 6)
+    ..lineTo(o.dx, o.dy + 6)
+    ..close();
+  c.drawPath(p, Paint()..color = color);
+  if (waves) {
+    final st = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3
+      ..strokeCap = StrokeCap.round
+      ..color = color;
+    for (final r in [9.0, 16.0]) {
+      c.drawArc(
+        Rect.fromCircle(center: Offset(o.dx + 17, o.dy), radius: r),
+        -0.85,
+        1.7,
+        false,
+        st,
+      );
+    }
+  }
+}
+
+void _drawAirplay(Canvas c, Offset o) {
+  final st = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 3.4
+    ..strokeCap = StrokeCap.round
+    ..color = Colors.white;
+  final cc = Offset(o.dx, o.dy - 3);
+  for (final r in [20.0, 11.0]) {
+    c.drawArc(Rect.fromCircle(center: cc, radius: r), 2.62, 4.19, false, st);
+  }
+  final tri = Path()
+    ..moveTo(o.dx - 9, o.dy + 17)
+    ..lineTo(o.dx + 9, o.dy + 17)
+    ..lineTo(o.dx, o.dy + 4)
+    ..close();
+  c.drawPath(tri, Paint()..color = Colors.white);
+}
+
+void _drawArrows(Canvas c, double cx, double cy, bool left) {
+  const s = 26.0;
+  const w = 30.0;
+  final p = Path();
+  if (left) {
+    p
+      ..moveTo(cx - w, cy)
+      ..lineTo(cx, cy - s)
+      ..lineTo(cx, cy + s)
+      ..close()
+      ..moveTo(cx, cy)
+      ..lineTo(cx + w, cy - s)
+      ..lineTo(cx + w, cy + s)
+      ..close();
+  } else {
+    p
+      ..moveTo(cx + w, cy)
+      ..lineTo(cx, cy - s)
+      ..lineTo(cx, cy + s)
+      ..close()
+      ..moveTo(cx, cy)
+      ..lineTo(cx - w, cy - s)
+      ..lineTo(cx - w, cy + s)
+      ..close();
+  }
+  c.drawPath(p, Paint()..color = Colors.white);
+  c.drawPath(
+    p,
+    Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 7
+      ..strokeJoin = StrokeJoin.round
+      ..color = Colors.white,
+  );
+}
+
+/// Latar (gambar di-zoom + blur) + kartu kaca + semua bagian yang diam.
+Future<Uint8List> _renderCardBase(ui.Image cover, String artist, String wm) {
+  return _pngOf(_cW, _cH, (c) {
+    final frame = Rect.fromLTWH(0, 0, _cW.toDouble(), _cH.toDouble());
+    final side = cover.width.toDouble();
+    final full = Rect.fromLTWH(0, 0, side, side);
+
+    // 1) latar: gambar yang sama, diperbesar memenuhi layar, lalu di-blur
+    final k = (_cH / side) * 1.25;
+    c.saveLayer(
+      frame,
+      Paint()
+        ..imageFilter = ui.ImageFilter.blur(
+          sigmaX: 50,
+          sigmaY: 50,
+          tileMode: TileMode.mirror,
+        ),
+    );
+    c.drawImageRect(
+      cover,
+      full,
+      Rect.fromCenter(center: frame.center, width: side * k, height: side * k),
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+    c.restore();
+    c.drawRect(frame, Paint()..color = const Color(0x40000000));
+
+    // 2) kartu kaca gelap
+    final card = RRect.fromRectAndRadius(
+      Rect.fromLTWH(_cardX, _cardY, _cardW, _cardH),
+      const Radius.circular(56),
+    );
+    c.drawRRect(card, Paint()..color = const Color(0xB0121212));
+    c.save();
+    c.clipRRect(card);
+    c.drawRect(
+      card.outerRect,
+      Paint()
+        ..shader = ui.Gradient.linear(
+          const Offset(0, _cardY),
+          const Offset(0, _cardY + 260),
+          const [Color(0x24FFFFFF), Color(0x00FFFFFF)],
+        ),
+    );
+    c.restore();
+    c.drawRRect(
+      card,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5
+        ..color = const Color(0x26FFFFFF),
+    );
+
+    // 3) sampul 1:1
+    final cr = RRect.fromRectAndRadius(
+      Rect.fromLTWH(_coverX, _coverY, _coverS, _coverS),
+      const Radius.circular(30),
+    );
+    c.drawRRect(
+      cr.shift(const Offset(0, 10)),
+      Paint()
+        ..color = const Color(0x59000000)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 18),
+    );
+    c.save();
+    c.clipRRect(cr);
+    c.drawImageRect(
+      cover,
+      full,
+      cr.outerRect,
+      Paint()..filterQuality = FilterQuality.high,
+    );
+    c.restore();
+
+    // 4) penulis
+    if (artist.isNotEmpty) {
+      _tpOne(artist, 34, FontWeight.w500, const Color(0x99FFFFFF),
+              maxWidth: 440)
+          .paint(c, const Offset(_coverX, _artistY));
+    }
+
+    // 5) trek progress (isinya jalan lewat FFmpeg)
+    c.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(_progX, _progY, _progW, _progH),
+        const Radius.circular(4),
+      ),
+      Paint()..color = const Color(0x40FFFFFF),
+    );
+
+    // 6) tombol: mundur, jeda, maju
+    _drawArrows(c, 205, _ctrlY, true);
+    _drawArrows(c, 515, _ctrlY, false);
+    for (final dx in [-17.0, 17.0]) {
+      c.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(
+              center: Offset(360 + dx, _ctrlY), width: 20, height: 68),
+          const Radius.circular(6),
+        ),
+        Paint()..color = Colors.white,
+      );
+    }
+
+    // 7) volume (hiasan)
+    _drawSpeaker(c, const Offset(108, _volY), const Color(0x80FFFFFF));
+    _drawSpeaker(c, const Offset(578, _volY), const Color(0xCCFFFFFF),
+        waves: true);
+    const vx = 150.0, vw = 400.0;
+    c.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(vx, _volY - 6, vw, 12),
+        const Radius.circular(6),
+      ),
+      Paint()..color = const Color(0x40FFFFFF),
+    );
+    c.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(vx, _volY - 6, vw * .52, 12),
+        const Radius.circular(6),
+      ),
+      Paint()..color = const Color(0xCCFFFFFF),
+    );
+
+    // 8) pil: ikon AirPlay + teks watermark (menggantikan tulisan "iPhone")
+    if (wm.isNotEmpty) {
+      final tp = _tpOne(wm, 30, FontWeight.w600, Colors.white, maxWidth: 360);
+      final pw = 28 + 44 + 12 + tp.width + 34;
+      final px = (_cW - pw) / 2;
+      c.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(px, _pillY - 31, pw, 62),
+          const Radius.circular(31),
+        ),
+        Paint()..color = const Color(0x40FFFFFF),
+      );
+      _drawAirplay(c, Offset(px + 28 + 22, _pillY));
+      tp.paint(c, Offset(px + 28 + 44 + 12, _pillY - tp.height / 2));
+    }
+  });
+}
+
+class _TitleImgs {
+  _TitleImgs(this.title, this.mask, this.period);
+  final Uint8List title;
+  final Uint8List? mask; // null = judul muat, tidak bergerak
+  final int period;
+}
+
+Future<_TitleImgs> _renderTitle(String raw) async {
+  final text = raw.length > 90 ? '${raw.substring(0, 90)}\u2026' : raw;
+  final tp = TextPainter(
+    text: TextSpan(
+      text: text,
+      style: const TextStyle(
+        fontSize: 42,
+        fontWeight: FontWeight.w800,
+        color: Colors.white,
+        height: 1.1,
+      ),
+    ),
+    textDirection: TextDirection.ltr,
+  )..layout();
+  final y = (_titleH - tp.height) / 2;
+  if (tp.width <= _titleW) {
+    final png = await _pngOf(_titleW.toInt(), _titleH.toInt(),
+        (c) => tp.paint(c, Offset(0, y)));
+    return _TitleImgs(png, null, 0);
+  }
+  final period = (tp.width + 110).ceil();
+  final png = await _pngOf(period * 2, _titleH.toInt(), (c) {
+    tp.paint(c, Offset(0, y));
+    tp.paint(c, Offset(period.toDouble(), y));
+  });
+  final mask = await _pngOf(_titleW.toInt(), _titleH.toInt(), (c) {
+    c.drawRect(
+      Rect.fromLTWH(0, 0, _titleW, _titleH),
+      Paint()
+        ..shader = ui.Gradient.linear(
+          const Offset(0, 0),
+          const Offset(_titleW, 0),
+          const [
+            Color(0xFF000000),
+            Color(0xFFFFFFFF),
+            Color(0xFFFFFFFF),
+            Color(0xFF000000),
+          ],
+          const [0, .06, .94, 1],
+        ),
+    );
+  });
+  return _TitleImgs(png, mask, period);
+}
+
+double _goertzel(Int16List x, int start, int n, double f, int sr) {
+  final k = 2 * math.cos(2 * math.pi * f / sr);
+  var s1 = 0.0, s2 = 0.0;
+  for (var i = 0; i < n; i++) {
+    final idx = start + i;
+    final v = (idx >= 0 && idx < x.length) ? x[idx] / 32768.0 : 0.0;
+    final s = v + k * s1 - s2;
+    s2 = s1;
+    s1 = s;
+  }
+  return math.sqrt(math.max(s1 * s1 + s2 * s2 - k * s1 * s2, 0.0));
+}
+
+void _rasterEq(Uint8List buf, List<double> lv) {
+  buf.fillRange(0, buf.length, 0);
+  const bw = 7.0, gap = 5.0;
+  const total = 6 * bw + 5 * gap;
+  final x0 = (_eqW - total) / 2;
+  const cy = _eqH / 2;
+  for (var b = 0; b < 6; b++) {
+    final len = 5.0 + (_eqH - 6.0 - 5.0) * lv[b];
+    final hl = math.max(0.0, len / 2 - bw / 2);
+    final cx = x0 + b * (bw + gap) + bw / 2;
+    final px0 = math.max(0, (cx - bw / 2 - 2).floor());
+    final px1 = math.min(_eqW - 1, (cx + bw / 2 + 2).ceil());
+    for (var y = 0; y < _eqH; y++) {
+      final dy = math.max(0.0, (y + .5 - cy).abs() - hl);
+      for (var x = px0; x <= px1; x++) {
+        final dx = x + .5 - cx;
+        final dist = math.sqrt(dx * dx + dy * dy) - bw / 2;
+        final cov = (.5 - dist).clamp(0.0, 1.0).toDouble();
+        if (cov <= 0) continue;
+        final o = (y * _eqW + x) * 4;
+        buf[o] = 255;
+        buf[o + 1] = 255;
+        buf[o + 2] = 255;
+        buf[o + 3] = (cov * 235).round();
+      }
+    }
+  }
+}
+
+/// Bar equalizer dihitung dari lagunya (6 pita frekuensi, bass -> treble),
+/// dinormalisasi otomatis supaya selalu hidup, lalu ditulis sebagai video mentah.
+Future<void> _writeEq(
+  Int16List pcm,
+  int sr,
+  double fps,
+  String path,
+  void Function(double p) onProgress,
+) async {
+  final total = (pcm.length / sr * fps).ceil();
+  final sink = File(path).openWrite();
+  const centers = [60.0, 120.0, 240.0, 480.0, 960.0, 1900.0];
+  const win = 512;
+  final peak = List<double>.filled(6, 5.0);
+  final h = List<double>.filled(6, 0.0);
+  final buf = Uint8List(_eqW * _eqH * 4);
+  for (var n = 0; n < total; n++) {
+    final center = (n / fps * sr).round();
+    final start = center - win ~/ 2;
+    for (var b = 0; b < 6; b++) {
+      final mag = _goertzel(pcm, start, win, centers[b], sr) +
+          _goertzel(pcm, start, win, centers[b] * 1.18, sr);
+      peak[b] = math.max(peak[b] * .992, math.max(mag, 5.0));
+      final lvl = math
+          .pow((mag / peak[b]).clamp(0.0, 1.0), 1.3)
+          .toDouble();
+      h[b] += (lvl - h[b]) * (lvl > h[b] ? .75 : .30);
+    }
+    _rasterEq(buf, h);
+    sink.add(Uint8List.fromList(buf));
+    if (n % 120 == 0) {
+      onProgress(n / total);
+      await Future<void>.delayed(Duration.zero);
+    }
+  }
+  await sink.flush();
+  await sink.close();
+}
+
+class _CardCtl extends ChangeNotifier {
+  _CardCtl(this.viewS);
+  final double viewS;
+  final TransformationController tc = TransformationController();
+  final TextEditingController title = TextEditingController();
+  final TextEditingController artist = TextEditingController();
+  final TextEditingController wm = TextEditingController(text: _cardWmMemo);
+  final ValueNotifier<String> status = ValueNotifier<String>('');
+  ui.Image? image;
+  double cw = 0, ch = 0, k = 1;
+  bool busy = false;
+
+  Future<void> pick() async {
+    if (busy) return;
+    final x = await ImagePicker().pickImage(source: ImageSource.gallery);
+    if (x == null) return;
+    final bytes = await x.readAsBytes();
+    final buf = await ui.ImmutableBuffer.fromUint8List(bytes);
+    final desc = await ui.ImageDescriptor.encoded(buf);
+    final big = math.max(desc.width, desc.height);
+    final codec = await desc.instantiateCodec(
+      targetWidth: (big > 2400 && desc.width >= desc.height) ? 2400 : null,
+      targetHeight: (big > 2400 && desc.height > desc.width) ? 2400 : null,
+    );
+    final fr = await codec.getNextFrame();
+    desc.dispose();
+    buf.dispose();
+    image = fr.image;
+    final iw = image!.width.toDouble();
+    final ih = image!.height.toDouble();
+    k = viewS / math.min(iw, ih);
+    cw = iw * k;
+    ch = ih * k;
+    // mulai di tengah gambar
+    tc.value = Matrix4.translationValues(-(cw - viewS) / 2, -(ch - viewS) / 2, 0);
+    status.value = '';
+    notifyListeners();
+  }
+}
+
+class _CardForm extends StatelessWidget {
+  const _CardForm({required this.ctl});
+  final _CardCtl ctl;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = ctl.viewS;
+    return Material(
+      type: MaterialType.transparency,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * .6,
+        ),
+        child: SingleChildScrollView(
+          child: AnimatedBuilder(
+            animation: ctl,
+            builder: (context, _) => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const SizedBox(height: 6),
+                Center(
+                  child: ctl.image == null
+                      ? Container(
+                          width: s,
+                          height: s,
+                          decoration: BoxDecoration(
+                            color: _w(.07),
+                            borderRadius: BorderRadius.circular(22),
+                          ),
+                          child: const Icon(Icons.image_outlined,
+                              size: 46, color: _muted),
+                        )
+                      : ClipRRect(
+                          borderRadius: BorderRadius.circular(22),
+                          child: SizedBox(
+                            width: s,
+                            height: s,
+                            child: InteractiveViewer(
+                              transformationController: ctl.tc,
+                              constrained: false,
+                              minScale: 1,
+                              maxScale: 5,
+                              boundaryMargin: EdgeInsets.zero,
+                              child: SizedBox(
+                                width: ctl.cw,
+                                height: ctl.ch,
+                                child: RawImage(
+                                  image: ctl.image,
+                                  fit: BoxFit.fill,
+                                  filterQuality: FilterQuality.medium,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  ctl.image == null
+                      ? 'Pilih gambar sampul (bebas panjang atau lebar).'
+                      : 'Geser dan cubit untuk mengatur potongan 1:1.',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: _muted, fontSize: 12.5),
+                ),
+                const SizedBox(height: 10),
+                TpPressable(
+                  onTap: ctl.pick,
+                  child: Container(
+                    height: 44,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: _w(.10),
+                      borderRadius: BorderRadius.circular(22),
+                      border: Border.all(color: _w(.16)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.photo_library_rounded, size: 18),
+                        const SizedBox(width: 8),
+                        Text(
+                          ctl.image == null ? 'Pilih gambar' : 'Ganti gambar',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: ctl.title,
+                  decoration: _fieldDeco('Nama musik'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: ctl.artist,
+                  decoration: _fieldDeco('Nama penulis'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: ctl.wm,
+                  decoration: _fieldDeco('Watermark (pengganti "iPhone")'),
+                ),
+                ValueListenableBuilder<String>(
+                  valueListenable: ctl.status,
+                  builder: (context, v, _) => v.isEmpty
+                      ? const SizedBox(height: 4)
+                      : Padding(
+                          padding: const EdgeInsets.only(top: 10, left: 2),
+                          child: Text(v,
+                              style: const TextStyle(
+                                  color: _muted, fontSize: 13)),
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Future<void> openCardMaker(BuildContext host, LibItem item) {
+  if (_cardOpen) return Future.value();
+  _cardOpen = true;
+  final viewS = math.min(280.0, MediaQuery.of(host).size.width - 150);
+  final ctl = _CardCtl(viewS);
+
+  Future<void> run() async {
+    if (ctl.busy) return;
+    if (ctl.image == null) {
+      ctl.status.value = 'Pilih gambar dulu.';
+      return;
+    }
+    final title = ctl.title.text.trim();
+    if (title.isEmpty) {
+      ctl.status.value = 'Isi nama musik dulu.';
+      return;
+    }
+    ctl.busy = true;
+    _cardWmMemo = ctl.wm.text.trim();
+    final tmp = await getTemporaryDirectory();
+    final dir = Directory(
+        '${tmp.path}/card-${DateTime.now().millisecondsSinceEpoch}');
+    try {
+      await dir.create(recursive: true);
+      void st(String m) => ctl.status.value = m;
+
+      st('Mengatur gambar...');
+      final cover =
+          await _cropSquare(ctl.image!, ctl.tc.value, ctl.viewS, ctl.k, 1080);
+
+      st('Menggambar kartu...');
+      final base = await _renderCardBase(cover, ctl.artist.text.trim(), _cardWmMemo);
+      await File('${dir.path}/base.png').writeAsBytes(base);
+      final ti = await _renderTitle(title);
+      await File('${dir.path}/title.png').writeAsBytes(ti.title);
+      if (ti.mask != null) {
+        await File('${dir.path}/mask.png').writeAsBytes(ti.mask!);
+      }
+      await File('${dir.path}/fill.png').writeAsBytes(
+        await _pngOf(_progW.toInt(), _progH.toInt(), (c) {
+          c.drawRect(
+            Rect.fromLTWH(0, 0, _progW, _progH),
+            Paint()..color = const Color(0xEBFFFFFF),
+          );
+        }),
+      );
+
+      st('Membaca audio...');
+      final src = await _resolveItemFile(item);
+      final pcmPath = '${dir.path}/audio.pcm';
+      await _runFfmpeg([
+        '-y', '-i', src.path, '-vn', '-ac', '1', '-ar', '8000',
+        '-f', 's16le', pcmPath,
+      ]);
+      final bytes = await File(pcmPath).readAsBytes();
+      final even = bytes.length - (bytes.length % 2);
+      final pcm = Int16List.sublistView(bytes, 0, even);
+      final dur = pcm.length / 8000.0;
+      if (dur < 1) throw Exception('Audio terlalu pendek atau tidak terbaca');
+
+      await _writeEq(pcm, 8000, 20, '${dir.path}/eq.raw', (p) {
+        st('Menyesuaikan beat dengan lagu... ${(p * 100).round()}%');
+      });
+
+      st('Membuat label waktu...');
+      final n = dur.ceil();
+      for (var i = 0; i < n; i++) {
+        final left = _tpOne(_mmss(i), 25, FontWeight.w600, const Color(0xB3FFFFFF));
+        final right = _tpOne('-${_mmss(math.max(0, (dur - i).round()))}', 25,
+            FontWeight.w600, const Color(0xB3FFFFFF));
+        final png = await _pngOf(_timeW.toInt(), _timeH.toInt(), (c) {
+          left.paint(c, const Offset(0, 2));
+          right.paint(c, Offset(_timeW - right.width, 2));
+        });
+        await File('${dir.path}/t_${i.toString().padLeft(4, '0')}.png')
+            .writeAsBytes(png);
+      }
+
+      // ---- susun video
+      final d = dur.toStringAsFixed(3);
+      final pw = _progW.toInt();
+      final marquee = ti.mask != null;
+      final fg = <String>[
+        'color=c=black@0.0:s=${pw}x${_progH.toInt()}:r=$_cFps,format=rgba[trk]',
+        '[4:v]format=rgba[fill]',
+        "[trk][fill]overlay=x='-$pw+$pw*t/$d':y=0:format=auto,format=rgba[bar]",
+        if (marquee) ...[
+          'color=c=black@0.0:s=${_titleW.toInt()}x${_titleH.toInt()}:r=$_cFps,format=rgba[tc]',
+          '[5:v]format=rgba[tt]',
+          "[tc][tt]overlay=x='-mod(t*$_marqueeSpeed,${ti.period})':y=0:format=auto,format=rgba,split[ta][tb]",
+          '[ta]alphaextract[al]',
+          '[6:v]format=gray[mk]',
+          '[al][mk]blend=all_mode=multiply[am]',
+          '[tb][am]alphamerge[tf]',
+        ] else
+          '[5:v]format=rgba[tf]',
+        '[0:v]format=yuv420p[bg]',
+        '[bg][bar]overlay=${_progX.toInt()}:${_progY.toInt()}:format=auto[v1]',
+        '[v1][tf]overlay=${_titleX.toInt()}:${_titleY.toInt()}:format=auto[v2]',
+        '[v2][3:v]overlay=${_progX.toInt()}:${_timeY.toInt()}:format=auto[v3]',
+        '[v3][2:v]overlay=${_eqX.toInt()}:${_eqY.toInt()}:format=auto[v4]',
+      ].join(';');
+
+      final out = '${dir.path}/card.mp4';
+      st('Membuat video (bisa beberapa menit, jangan tutup aplikasi)...');
+      await _runFfmpeg([
+        '-y',
+        '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/base.png',
+        '-i', src.path,
+        '-f', 'rawvideo', '-pixel_format', 'rgba',
+        '-video_size', '${_eqW}x$_eqH', '-framerate', '20',
+        '-i', '${dir.path}/eq.raw',
+        '-framerate', '1', '-start_number', '0', '-i', '${dir.path}/t_%04d.png',
+        '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/fill.png',
+        '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/title.png',
+        if (marquee) ...[
+          '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/mask.png',
+        ],
+        '-filter_complex', fg,
+        '-map', '[v4]', '-map', '1:a:0',
+        '-t', d,
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '27',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '192k',
+        '-movflags', '+faststart',
+        out,
+      ]);
+      final of = File(out);
+      if (!await of.exists() || await of.length() == 0) {
+        throw Exception('Video tidak terbentuk');
+      }
+
+      st('Menyimpan...');
+      final safe = title
+          .replaceAll(RegExp(r'[\\/:*?"<>|]'), ' ')
+          .trim();
+      final shortName = safe.length > 60 ? safe.substring(0, 60) : safe;
+      const sub = 'Toolpack/Kartu';
+      final name = 'Kartu - $shortName.mp4';
+      final r = await _native.invokeMapMethod<String, String>('save', {
+        'path': out,
+        'sub': sub,
+        'name': name,
+        'mime': 'video/mp4',
+      });
+      _savedHook?.call(LibItem(
+        name: r?['name'] ?? name,
+        path: r?['path'] ?? '',
+        uri: r?['uri'] ?? '',
+        kind: 'video',
+        folder: sub,
+      ));
+      if (host.mounted) Navigator.of(host).pop();
+    } catch (e) {
+      ctl.status.value = 'Gagal: $e';
+    } finally {
+      ctl.busy = false;
+      try {
+        await dir.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  return GlassDialog.show<void>(
+    context: host,
+    title: 'Buat kartu',
+    message: item.name,
+    content: _CardForm(ctl: ctl),
+    actions: [
+      GlassDialogAction(label: 'Buat', isPrimary: true, onPressed: run),
+      GlassDialogAction(
+        label: 'Batal',
+        onPressed: () {
+          if (!ctl.busy) Navigator.of(host).pop();
+        },
+      ),
+    ],
+  ).whenComplete(() {
+    _cardOpen = false;
+    Future.delayed(const Duration(seconds: 1), () {
+      ctl.tc.dispose();
+      ctl.title.dispose();
+      ctl.artist.dispose();
+      ctl.wm.dispose();
+      ctl.dispose();
+    });
+  });
 }
 
 // ===========================================================================
