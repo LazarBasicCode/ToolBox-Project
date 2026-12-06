@@ -18,6 +18,7 @@ import java.io.File
 // open  : buka file dengan pemilih aplikasi (chooser) bawaan Android
 // scan  : daftar file di Download/Toolpack (untuk halaman Pustaka)
 // cache : salin content:// ke cache supaya bisa diputar pemutar internal
+// overwrite : timpa isi file lama; delete : hapus file lewat uri
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -38,10 +39,47 @@ class MainActivity : FlutterActivity() {
                             openWithChooser(uri, mime)
                             result.success(true)
                         }
+                        "overwrite" -> {
+                            // Timpa isi file yang sudah ada (tanpa membuat duplikat)
+                            val uri = Uri.parse(call.argument<String>("uri")!!)
+                            val src = call.argument<String>("path")!!
+                            contentResolver.openOutputStream(uri, "wt")!!.use { o ->
+                                File(src).inputStream().use { it.copyTo(o) }
+                            }
+                            result.success(true)
+                        }
+                        "delete" -> {
+                            val uri = Uri.parse(call.argument<String>("uri")!!)
+                            val ok = if (uri.scheme == "file") {
+                                File(uri.path ?: "").delete()
+                            } else {
+                                contentResolver.delete(uri, null, null) > 0
+                            }
+                            result.success(ok)
+                        }
+                        "fgs" -> {
+                            // layanan latar: audio tetap jalan saat aplikasi ditinggalkan
+                            val on = call.argument<Boolean>("on") ?: false
+                            val i = Intent(this, PlaybackService::class.java)
+                            if (on) {
+                                i.putExtra("title", call.argument<String>("title") ?: "Toolbox")
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i)
+                                else startService(i)
+                            } else {
+                                stopService(i)
+                            }
+                            result.success(true)
+                        }
                         "scan" -> result.success(scanToolpack())
                         "cache" -> {
                             val uri = Uri.parse(call.argument<String>("uri")!!)
                             val name = call.argument<String>("name")!!
+                            // buang salinan lama (>30 menit); nama unik per pemutaran
+                            cacheDir.listFiles()?.forEach {
+                                if (it.name.startsWith("play-") &&
+                                    System.currentTimeMillis() - it.lastModified() > 30 * 60 * 1000
+                                ) it.delete()
+                            }
                             val f = File(cacheDir, "play-$name")
                             contentResolver.openInputStream(uri)!!.use { i ->
                                 f.outputStream().use { o -> i.copyTo(o) }
@@ -147,8 +185,15 @@ class MainActivity : FlutterActivity() {
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             contentResolver.update(uri, values, null, null)
-            val full = Environment.getExternalStorageDirectory().absolutePath + "/Download/$sub/$name"
-            return mapOf("path" to full, "uri" to uri.toString())
+            // Android bisa mengganti nama bila bentrok, mis. "a (1).m4a".
+            var finalName = name
+            contentResolver.query(
+                uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null
+            )?.use { c ->
+                if (c.moveToFirst()) finalName = c.getString(0) ?: name
+            }
+            val full = Environment.getExternalStorageDirectory().absolutePath + "/Download/$sub/$finalName"
+            return mapOf("path" to full, "uri" to uri.toString(), "name" to finalName)
         } else {
             val dir = File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
@@ -158,7 +203,7 @@ class MainActivity : FlutterActivity() {
             val dst = File(dir, name)
             File(src).copyTo(dst, true)
             MediaScannerConnection.scanFile(this, arrayOf(dst.absolutePath), null, null)
-            return mapOf("path" to dst.absolutePath, "uri" to Uri.fromFile(dst).toString())
+            return mapOf("path" to dst.absolutePath, "uri" to Uri.fromFile(dst).toString(), "name" to name)
         }
     }
 }

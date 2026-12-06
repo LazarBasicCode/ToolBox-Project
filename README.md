@@ -24,4 +24,7 @@ Download/Toolpack/TikTok/Cover-Musik
 - FFmpeg: ffmpeg_kit_flutter_new_min_gpl (x264 untuk H.264). Efek suara/video ditulis sendiri
   (lihat EditSpec di main.dart).
 - Lisensi: paket min_gpl berlisensi GPL-3.0 efektif.
+- Tekan lama unduhan (Beranda / Pustaka) membuka menu: Putar, Edit, Buka di aplikasi lain. Edit MENIMPA file aslinya (tanpa duplikat). File asli dicadangkan sekali di penyimpanan privat aplikasi; menu tekan-lama punya "Kembalikan ke asli" yang memulihkannya lalu menghapus cadangan. Audio hasil edit berformat .m4a (mp3 diganti m4a dengan nama yang sama).
+- Pemutar audio memakai audioplayers (MediaPlayer Android), video memakai video_player.
+- Border kaca digambar oleh _EdgePainter: sisi lurus abu terang, lengkungan memudar ke hitam di tengah.
 - Api beranda: ubah kMonoFlame di main.dart menjadi false untuk api oranye.

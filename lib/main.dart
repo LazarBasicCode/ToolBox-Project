@@ -5,8 +5,10 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter;
 
+import 'package:audioplayers/audioplayers.dart' as ap;
 import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_kit.dart';
 import 'package:flutter/cupertino.dart' show CupertinoSlider;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
@@ -259,9 +261,15 @@ class EditSpec extends ChangeNotifier {
   double tempo = 1.0;
   double semis = 0;
   int look = 0;
+  double volume = 1.0; // 0.0 - 3.0 (100% = asli)
+  double bass = 0; // dB, -10 .. +15
 
   bool get soundChanged =>
-      style != 0 || (tempo - 1).abs() > .001 || semis.abs() > .001;
+      style != 0 ||
+      (tempo - 1).abs() > .001 ||
+      semis.abs() > .001 ||
+      (volume - 1).abs() > .004 ||
+      bass.abs() > .04;
   bool get lookChanged => look != 0;
   bool get changed => soundChanged || lookChanged;
 
@@ -270,17 +278,28 @@ class EditSpec extends ChangeNotifier {
   double get pitch =>
       _styles[style].pitch * math.pow(2, semis / 12).toDouble();
 
-  void update({int? style, double? tempo, double? semis, int? look}) {
+  void update({
+    int? style,
+    double? tempo,
+    double? semis,
+    int? look,
+    double? volume,
+    double? bass,
+  }) {
     if (style != null) this.style = style;
     if (tempo != null) this.tempo = tempo;
     if (semis != null) this.semis = semis;
     if (look != null) this.look = look;
+    if (volume != null) this.volume = volume;
+    if (bass != null) this.bass = bass;
     notifyListeners();
   }
 
   void resetTempo() {
     tempo = 1.0;
     semis = 0;
+    volume = 1.0;
+    bass = 0;
     notifyListeners();
   }
 
@@ -289,6 +308,8 @@ class EditSpec extends ChangeNotifier {
     tempo = 1.0;
     semis = 0;
     look = 0;
+    volume = 1.0;
+    bass = 0;
     notifyListeners();
   }
 
@@ -307,6 +328,11 @@ class EditSpec extends ChangeNotifier {
       parts.addAll(_atempo(sp / pt));
     }
     parts.addAll(st.fx);
+    if (bass.abs() > .04) parts.add('bass=g=${bass.toStringAsFixed(1)}');
+    if ((volume - 1).abs() > .004) {
+      parts.add('volume=${volume.toStringAsFixed(2)}');
+      if (volume > 1) parts.add('alimiter=limit=0.95');
+    }
     return parts.isEmpty ? null : parts.join(',');
   }
 
@@ -337,8 +363,6 @@ Future<void> main() async {
     LiquidGlassWidgets.wrap(
       child: const ToolboxApp(),
       brightnessResolver: Theme.maybeBrightnessOf,
-      // Kualitas kaca menyesuaikan kemampuan HP supaya tidak lag.
-      adaptiveQuality: true,
     ),
   );
 }
@@ -402,6 +426,8 @@ Color _skyColor(DateTime t) {
   return cols.last;
 }
 
+/// Latar statis (dipakai kaca untuk sampling): abu-abu hangat + semburat
+/// warna waktu di atas. Bagian yang beranimasi ada di [TpFireGlow].
 class TpBackdrop extends StatelessWidget {
   const TpBackdrop({super.key, required this.now});
   final DateTime now;
@@ -412,7 +438,16 @@ class TpBackdrop extends StatelessWidget {
     return Stack(
       fit: StackFit.expand,
       children: [
-        Image.asset('assets/wallpaper.jpg', fit: BoxFit.cover, cacheWidth: 720),
+        const DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0xFF45443F), Color(0xFF2F2E2B), Color(0xFF1F1E1C)],
+              stops: [0, .55, 1],
+            ),
+          ),
+        ),
         FractionallySizedBox(
           alignment: Alignment.topCenter,
           heightFactor: .30,
@@ -421,7 +456,7 @@ class TpBackdrop extends StatelessWidget {
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [c.withAlpha(170), c.withAlpha(0)],
+                colors: [c.withAlpha(110), c.withAlpha(0)],
               ),
             ),
           ),
@@ -429,6 +464,110 @@ class TpBackdrop extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Cahaya warna-waktu yang bergerak pelan seperti api: satu sisi menyala
+/// saat sisi lain memudar. Hanya gradasi radial (lembut/buram, tanpa filter
+/// blur) dan diperbarui ~15x per detik supaya ringan.
+class TpFireGlow extends StatefulWidget {
+  const TpFireGlow({super.key, required this.color});
+  final Color color;
+
+  @override
+  State<TpFireGlow> createState() => _TpFireGlowState();
+}
+
+class _TpFireGlowState extends State<TpFireGlow>
+    with SingleTickerProviderStateMixin {
+  final ValueNotifier<double> _t = ValueNotifier<double>(0);
+  late final Ticker _ticker;
+  int _last = -1000;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker((d) {
+      final ms = d.inMilliseconds;
+      if (ms - _last < 66) return;
+      _last = ms;
+      _t.value = ms / 1000.0;
+    })
+      ..start();
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    _t.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          size: Size.infinite,
+          painter: _GlowPainter(_t, widget.color),
+        ),
+      ),
+    );
+  }
+}
+
+class _GlowPainter extends CustomPainter {
+  _GlowPainter(this.t, this.color) : super(repaint: t);
+  final ValueListenable<double> t;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final time = t.value;
+    final w = size.width;
+    final h = size.height;
+
+    void blob(Offset c, double r, double alpha) {
+      final a = _cl(alpha, 0, 1);
+      canvas.drawCircle(
+        c,
+        r,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              color.withAlpha((a * 255).round()),
+              color.withAlpha(0),
+            ],
+          ).createShader(Rect.fromCircle(center: c, radius: r)),
+      );
+    }
+
+    // Kiri dan kanan berlawanan fase: satu menyala, satu memudar.
+    final l = .5 + .5 * math.sin(time * .75);
+    final rr = .5 + .5 * math.sin(time * .75 + math.pi);
+    final flick = 1 + .07 * math.sin(time * 6.1) * math.sin(time * 2.3);
+
+    blob(
+      Offset(w * (.05 + .05 * math.sin(time * .5)),
+          h * (.10 + .03 * math.sin(time * .9))),
+      w * .85,
+      (.06 + .36 * l) * flick,
+    );
+    blob(
+      Offset(w * (.97 - .05 * math.sin(time * .45 + 1)),
+          h * (.18 + .03 * math.sin(time * .8 + 2))),
+      w * .80,
+      (.06 + .36 * rr) * flick,
+    );
+    // Cahaya lembut di bawah, bergerak sangat pelan.
+    blob(
+      Offset(w * (.5 + .18 * math.sin(time * .3)), h * 1.02),
+      w * .95,
+      .10 + .10 * (.5 + .5 * math.sin(time * .55 + 1.3)),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_GlowPainter old) => old.color != color;
 }
 
 // ===========================================================================
@@ -463,9 +602,13 @@ class _ShellState extends State<Shell> {
   @override
   void initState() {
     super.initState();
+    _queueOf = () => _items;
     _buildPages();
     _clock = Timer.periodic(const Duration(minutes: 10), (_) {
       if (mounted) setState(() => _bg = TpBackdrop(now: DateTime.now()));
+    });
+    _Bk.load().then((_) {
+      if (mounted) setState(_buildPages);
     });
     _Store.load().then((l) {
       if (mounted && l.isNotEmpty) {
@@ -493,12 +636,14 @@ class _ShellState extends State<Shell> {
       onSaved: _saved,
       onOpen: _open,
       onEdit: _editItem,
+      onRestore: _restoreItem,
     );
     _search = SearchPage(onOpenTikTok: _openTikTok);
     _lib = LibraryPage(
       items: _items,
       onOpen: _open,
       onEdit: _editItem,
+      onRestore: _restoreItem,
       onRefresh: _scan,
     );
   }
@@ -515,8 +660,22 @@ class _ShellState extends State<Shell> {
 
   void _open(LibItem it) => openItemSheet(context, it);
 
-  void _editItem(LibItem it) =>
-      openEditor(context, it, existing: _items, onSaved: _saved);
+  void _editItem(LibItem it) => openEditor(context, it, onDone: _replaced);
+
+  void _restoreItem(LibItem it) =>
+      restoreOriginal(context, it, onDone: _replaced);
+
+  /// File [old] diganti [neu] (menimpa) -> daftar diperbarui, tanpa duplikat.
+  void _replaced(LibItem old, LibItem neu) {
+    final i = _items.indexWhere((e) => e.uri == old.uri);
+    if (i >= 0) {
+      _items[i] = neu;
+    } else {
+      _items.insert(0, neu);
+    }
+    _Store.save(_items);
+    setState(_buildPages);
+  }
 
   /// Membaca isi folder Download/Toolpack (termasuk unduhan versi lama).
   Future<void> _scan() async {
@@ -593,6 +752,7 @@ class _ShellState extends State<Shell> {
         },
         child: Stack(
           children: [
+            Positioned.fill(child: TpFireGlow(color: _skyColor(DateTime.now()))),
             for (var i = 0; i < pages.length; i++)
               Positioned.fill(
                 child: _PageHost(active: i == _tab, child: pages[i]),
@@ -815,31 +975,52 @@ class _EdgePainter extends CustomPainter {
     canvas.drawLine(
         Offset(w - half, half + r), Offset(w - half, h - half - r), line);
 
-    // Lengkungan: abu terang -> hitam di tengah -> abu terang.
-    void arc(Offset c, double a0) {
+    // Lengkungan: abu terang di ujung -> hitam di tengah -> abu terang.
+    void arc(Offset c, double a0, double sweep) {
       final rect = Rect.fromCircle(center: c, radius: r);
       final p = Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = sw
         ..shader = SweepGradient(
-          startAngle: a0,
-          endAngle: a0 + math.pi / 2,
+          startAngle: 0,
+          endAngle: sweep,
           colors: [light, dark, light],
           stops: const [0, .5, 1],
+          transform: GradientRotation(a0),
         ).createShader(rect);
-      canvas.drawArc(rect, a0, math.pi / 2, false, p);
+      canvas.drawArc(rect, a0, sweep, false, p);
     }
 
-    arc(Offset(half + r, half + r), math.pi); // kiri atas
-    arc(Offset(w - half - r, half + r), 1.5 * math.pi); // kanan atas
-    arc(Offset(w - half - r, h - half - r), 0); // kanan bawah
-    arc(Offset(half + r, h - half - r), math.pi / 2); // kiri bawah
+    final pill = h - 2 * (half + r) < 1; // tidak ada sisi lurus kiri/kanan
+    if (pill) {
+      // Kiri dan kanan = satu setengah lingkaran penuh, hitam di tengahnya.
+      arc(Offset(half + r, h / 2), math.pi / 2, math.pi); // kiri
+      arc(Offset(w - half - r, h / 2), 1.5 * math.pi, math.pi); // kanan
+    } else {
+      arc(Offset(half + r, half + r), math.pi, math.pi / 2); // kiri atas
+      arc(Offset(w - half - r, half + r), 1.5 * math.pi, math.pi / 2);
+      arc(Offset(w - half - r, h - half - r), 0, math.pi / 2); // kanan bawah
+      arc(Offset(half + r, h - half - r), math.pi / 2, math.pi / 2);
+    }
   }
 
   @override
   bool shouldRepaint(_EdgePainter old) =>
       old.radius != radius || old.strength != strength;
 }
+
+/// Blur latar hanya dipasang bila perlu: BackdropFilter itu mahal di GPU.
+Widget _maybeBlur({
+  required bool useBlur,
+  required Widget child,
+  double sigma = 12,
+}) =>
+    useBlur
+        ? BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+            child: child,
+          )
+        : child;
 
 /// Permukaan kaca: blur + gradasi putih + border hitam-putih selang-seling.
 class TpGlass extends StatelessWidget {
@@ -848,6 +1029,7 @@ class TpGlass extends StatelessWidget {
     required this.child,
     this.radius = 28,
     this.blur = 12,
+    this.blurWhenIdle = true,
     this.strength = 0,
     this.glow = 0,
     this.padding = EdgeInsets.zero,
@@ -855,6 +1037,7 @@ class TpGlass extends StatelessWidget {
   final Widget child;
   final double radius;
   final double blur;
+  final bool blurWhenIdle;
   final double strength;
   final double glow;
   final EdgeInsetsGeometry padding;
@@ -870,8 +1053,9 @@ class TpGlass extends StatelessWidget {
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(radius),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+        child: _maybeBlur(
+          useBlur: blur > 0 && (blurWhenIdle || st > .02 || gl > .02),
+          sigma: blur,
           child: CustomPaint(
             foregroundPainter: _EdgePainter(radius, st),
             child: Container(
@@ -1094,6 +1278,7 @@ class _TpButtonState extends State<TpButton> with TickerProviderStateMixin {
                     height: 56,
                     child: TpGlass(
                       radius: 28,
+                      blurWhenIdle: false,
                       strength: p,
                       glow: p,
                       child: content,
@@ -1335,11 +1520,9 @@ class _TpChoiceState extends State<TpChoice> with TickerProviderStateMixin {
                 ),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(_pillH / 2),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(
-                      sigmaX: .001 + 10 * grab,
-                      sigmaY: .001 + 10 * grab,
-                    ),
+                  child: _maybeBlur(
+                    useBlur: grab > .03,
+                    sigma: 10 * grab + .5,
                     child: CustomPaint(
                       foregroundPainter: _EdgePainter(_pillH / 2, grab),
                       child: Container(
@@ -1472,14 +1655,27 @@ class TpFlame extends StatefulWidget {
 
 class _TpFlameState extends State<TpFlame>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1800),
-  )..repeat();
+  // Emoji api statis + beberapa percikan kecil di ujungnya (~15 fps).
+  final ValueNotifier<double> _t = ValueNotifier<double>(0);
+  late final Ticker _ticker;
+  int _last = -1000;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker((d) {
+      final ms = d.inMilliseconds;
+      if (ms - _last < 66) return;
+      _last = ms;
+      _t.value = ms / 1000.0;
+    })
+      ..start();
+  }
 
   @override
   void dispose() {
-    _c.dispose();
+    _ticker.dispose();
+    _t.dispose();
     super.dispose();
   }
 
@@ -1488,102 +1684,60 @@ class _TpFlameState extends State<TpFlame>
     return SizedBox(
       width: widget.size,
       height: widget.size * 1.15,
-      child: RepaintBoundary(
-        child: CustomPaint(painter: _FlamePainter(_c)),
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Center(
+            child: Text(
+              '\u{1F525}',
+              style: TextStyle(fontSize: widget.size * .86, height: 1),
+            ),
+          ),
+          Positioned.fill(
+            child: RepaintBoundary(
+              child: CustomPaint(painter: _SparkPainter(_t)),
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
-class _FlamePainter extends CustomPainter {
-  _FlamePainter(this.c) : super(repaint: c);
-  final Animation<double> c;
-
-  static const double _tau = math.pi * 2;
-
-  void _layer(Canvas canvas, Size s, double t, double scale, double phase,
-      List<Color> cols) {
-    final w = s.width;
-    final h = s.height;
-    final sway = math.sin(t * _tau + phase) * w * .045;
-    final flick = 1 + .06 * math.sin(t * _tau * 3 + phase * 1.7);
-    final cx = w / 2;
-    final baseY = h * .98;
-    final fh = h * .92 * scale * flick;
-    final hw = w * .30 * scale;
-    final tipX = cx + sway * 2.2;
-    final tipY = baseY - fh;
-
-    final path = Path()
-      ..moveTo(cx, baseY)
-      ..cubicTo(cx - hw * 1.7, baseY - fh * .02, cx - hw * .9 + sway,
-          baseY - fh * .62, tipX, tipY)
-      ..cubicTo(cx + hw * .9 + sway, baseY - fh * .62, cx + hw * 1.7,
-          baseY - fh * .02, cx, baseY)
-      ..close();
-
-    final paint = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.bottomCenter,
-        end: Alignment.topCenter,
-        colors: cols,
-      ).createShader(Rect.fromLTWH(0, tipY, w, fh));
-    canvas.drawPath(path, paint);
-  }
+class _SparkPainter extends CustomPainter {
+  _SparkPainter(this.t) : super(repaint: t);
+  final ValueListenable<double> t;
+  static const _n = 5;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final t = c.value;
-    final w = size.width;
-    final h = size.height;
-
-    canvas.drawCircle(
-      Offset(w / 2, h * .70),
-      w * .40,
-      Paint()
-        ..color = kMonoFlame
-            ? const Color.fromRGBO(255, 255, 255, .16)
-            : const Color.fromRGBO(255, 120, 20, .22)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12),
-    );
-
-    if (kMonoFlame) {
-      _layer(canvas, size, t, 1.0, 0.0, const [
-        Color.fromRGBO(255, 255, 255, .20),
-        Color.fromRGBO(255, 255, 255, .55),
-      ]);
-      _layer(canvas, size, t, .68, 1.3, const [
-        Color.fromRGBO(255, 255, 255, .45),
-        Color.fromRGBO(255, 255, 255, .85),
-      ]);
-      _layer(canvas, size, t, .38, 2.6, const [
-        Color.fromRGBO(255, 255, 255, .85),
-        Color.fromRGBO(255, 255, 255, 1),
-      ]);
-    } else {
-      _layer(canvas, size, t, 1.0, 0.0,
-          const [Color(0xFFFF3D00), Color(0xFFFF8A00)]);
-      _layer(canvas, size, t, .68, 1.3,
-          const [Color(0xFFFF8F00), Color(0xFFFFC107)]);
-      _layer(canvas, size, t, .38, 2.6,
-          const [Color(0xFFFFD54F), Color(0xFFFFF8E1)]);
-    }
-
-    final ember = Paint();
-    for (var i = 0; i < 5; i++) {
-      final pt = (t + i * .2) % 1;
-      final x = w / 2 + math.sin(t * _tau + i * 1.9) * w * .22 * pt;
-      final y = h * .72 - pt * h * .78;
-      final a = (1 - pt) * .8;
-      ember.color = kMonoFlame
-          ? Color.fromRGBO(255, 255, 255, a)
-          : Color.fromRGBO(255, 190, 70, a);
-      canvas.drawCircle(Offset(x, y), (1 - pt) * w * .03 + .6, ember);
+  void paint(Canvas canvas, Size s) {
+    final time = t.value;
+    final cx = s.width / 2;
+    final tipY = s.height * .20;
+    final p = Paint();
+    for (var i = 0; i < _n; i++) {
+      final seed = i * .37 + .11;
+      final u = (time * .85 + seed * 2.3) % 1.0; // umur percikan 0..1
+      final dir = i.isEven ? -1.0 : 1.0;
+      final dx = dir *
+          (s.width * .06 + s.width * .16 * u) *
+          (.6 + .4 * math.sin(seed * 9));
+      final x = cx + dx + math.sin(time * 5 + i) * 1.2;
+      final y = tipY - u * s.height * .30;
+      final a = (1 - u) * (1 - u);
+      final r = (1.0 + (i % 3) * .45) * (1 - u * .6);
+      p.color = Color.lerp(
+        const Color(0xFFFFE08A),
+        const Color(0xFFFF7A1A),
+        u,
+      )!
+          .withAlpha((a * 255).round().clamp(0, 255));
+      canvas.drawCircle(Offset(x, y), r, p);
     }
   }
 
   @override
-  bool shouldRepaint(_FlamePainter old) => false;
+  bool shouldRepaint(_SparkPainter old) => false;
 }
 
 // ===========================================================================
@@ -1745,17 +1899,40 @@ class _RgbLinePainter extends CustomPainter {
 // ===========================================================================
 
 Future<File> _resolveItemFile(LibItem it) async {
-  if (it.path.isNotEmpty && await File(it.path).exists()) return File(it.path);
-  if (it.uri.isEmpty) throw Exception('File tidak ditemukan');
-  final p = await _native.invokeMethod<String>('cache', {
-    'uri': it.uri,
-    'name': it.name,
-  });
-  if (p == null) throw Exception('File tidak bisa dibaca');
-  return File(p);
+  // Utama: salin lewat content:// (ContentResolver) -> selalu bisa dibaca,
+  // tidak bergantung izin path Download (scoped storage Android 11+).
+  if (it.uri.startsWith('content://')) {
+    try {
+      final p = await _native.invokeMethod<String>('cache', {
+        'uri': it.uri,
+        'name': '${DateTime.now().microsecondsSinceEpoch}-${it.name}',
+      });
+      if (p != null) {
+        final f = File(p);
+        if (await f.exists() && await f.length() > 0) return f;
+      }
+    } catch (_) {}
+  }
+  if (it.path.isNotEmpty) {
+    final f = File(it.path);
+    if (await f.exists() && await f.length() > 0) return f;
+  }
+  throw Exception('File tidak ditemukan atau kosong');
 }
 
+// Penjaga: satu jenis dialog hanya boleh terbuka satu kali (anti tab dobel).
+bool _sheetOpen = false;
+bool _playerOpen = false;
+bool _menuOpen = false;
+bool _editorOpen = false;
+bool _restoreOpen = false;
+
+/// Diisi Shell: daftar unduhan terkini, dipakai untuk antrean putar otomatis.
+List<LibItem> Function()? _queueOf;
+
 Future<void> openItemSheet(BuildContext host, LibItem item) {
+  if (_sheetOpen) return Future.value();
+  _sheetOpen = true;
   return GlassDialog.show<void>(
     context: host,
     barrierDismissible: true,
@@ -1767,7 +1944,7 @@ Future<void> openItemSheet(BuildContext host, LibItem item) {
         isPrimary: true,
         onPressed: () {
           Navigator.of(host).pop();
-          _playInApp(host, item);
+          _after(() => _playInApp(host, item));
         },
       ),
       GlassDialogAction(
@@ -1782,16 +1959,27 @@ Future<void> openItemSheet(BuildContext host, LibItem item) {
         onPressed: () => Navigator.of(host).pop(),
       ),
     ],
-  );
+  ).whenComplete(() => _sheetOpen = false);
 }
 
 Future<void> _playInApp(BuildContext host, LibItem item) {
+  if (_playerOpen) return Future.value();
+  _playerOpen = true;
+  final all = _queueOf?.call() ?? <LibItem>[];
+  final same = [
+    for (final e in all)
+      if (e.kind == item.kind) e,
+  ];
+  var idx = same.indexWhere((e) => e.uri == item.uri);
+  final queue = idx >= 0 ? same : <LibItem>[item];
+  if (idx < 0) idx = 0;
   return GlassDialog.show<void>(
     context: host,
-    title: item.name,
+    title: 'Pemutar',
     content: _MediaPlayer(
       video: item.kind == 'video',
-      source: (_) => _resolveItemFile(item),
+      queue: queue,
+      index: idx,
     ),
     actions: [
       GlassDialogAction(
@@ -1799,7 +1987,7 @@ Future<void> _playInApp(BuildContext host, LibItem item) {
         onPressed: () => Navigator.of(host).pop(),
       ),
     ],
-  );
+  ).whenComplete(() => _playerOpen = false);
 }
 
 Future<void> _openExternal(BuildContext host, LibItem item) async {
@@ -1826,8 +2014,19 @@ Future<void> _openExternal(BuildContext host, LibItem item) async {
 
 /// Pemutar sederhana (video / audio) untuk isi dialog.
 class _MediaPlayer extends StatefulWidget {
-  const _MediaPlayer({required this.source, required this.video});
-  final Future<File> Function(void Function(String) status) source;
+  const _MediaPlayer({
+    this.source,
+    this.queue = const [],
+    this.index = 0,
+    required this.video,
+  });
+
+  /// Dipakai untuk pratinjau (satu file hasil olahan).
+  final Future<File> Function(void Function(String) status)? source;
+
+  /// Dipakai untuk memutar unduhan: daftar sejenis, putar otomatis berikutnya.
+  final List<LibItem> queue;
+  final int index;
   final bool video;
 
   @override
@@ -1835,65 +2034,243 @@ class _MediaPlayer extends StatefulWidget {
 }
 
 class _MediaPlayerState extends State<_MediaPlayer> {
+  // Video: video_player. Audio: audioplayers (MediaPlayer bawaan Android).
   VideoPlayerController? _c;
+  ap.AudioPlayer? _a;
+  final List<StreamSubscription<dynamic>> _subs = [];
+  Duration _aPos = Duration.zero;
+  Duration _aDur = Duration.zero;
+  bool _aPlaying = false;
+  bool _repeat = false;
+  bool _done = false;
+  int _i = 0;
+  int _seq = 0; // hanya permintaan terbaru yang boleh memutar (anti dobel)
   String _msg = 'Menyiapkan...';
   String _err = '';
   bool _ready = false;
 
+  bool get _hasQueue => widget.queue.isNotEmpty;
+  String get _title => _hasQueue ? widget.queue[_i].name : '';
+
   @override
   void initState() {
     super.initState();
-    _load();
+    _i = _hasQueue
+        ? math.min(math.max(widget.index, 0), widget.queue.length - 1)
+        : 0;
+    // Mulai setelah frame pertama (tidak memanggil setState di initState).
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _start(_i);
+    });
   }
 
-  Future<void> _load() async {
+  Future<void> _fgs(bool on) async {
+    if (widget.video) return;
     try {
-      final f = await widget.source((m) {
-        if (mounted) setState(() => _msg = m);
+      await _native.invokeMethod('fgs', {
+        'on': on,
+        'title': _title.isEmpty ? 'Toolbox' : _title,
       });
-      if (!mounted) return;
-      final c = VideoPlayerController.file(f);
-      _c = c;
-      await c.initialize();
-      if (!mounted) {
-        await c.dispose();
-        return;
+    } catch (_) {}
+  }
+
+  Future<void> _stopCurrent() async {
+    for (final s in _subs) {
+      await s.cancel();
+    }
+    _subs.clear();
+    final a = _a;
+    final c = _c;
+    _a = null;
+    _c = null;
+    if (mounted) setState(() => _ready = false);
+    await WidgetsBinding.instance.endOfFrame;
+    try {
+      await a?.dispose();
+    } catch (_) {}
+    try {
+      await c?.dispose();
+    } catch (_) {}
+  }
+
+  Future<void> _start(int i) async {
+    final seq = ++_seq;
+    _done = false;
+    if (mounted) {
+      setState(() {
+        _i = i;
+        _err = '';
+        _msg = 'Menyiapkan...';
+        _aPos = Duration.zero;
+        _aDur = Duration.zero;
+        _aPlaying = false;
+      });
+    }
+    await _stopCurrent();
+    if (!mounted || seq != _seq) return;
+    try {
+      final File f = _hasQueue
+          ? await _resolveItemFile(widget.queue[i])
+          : await widget.source!((m) {
+              if (mounted && seq == _seq) setState(() => _msg = m);
+            });
+      if (!mounted || seq != _seq) return;
+
+      if (widget.video) {
+        final c = VideoPlayerController.file(f);
+        _c = c;
+        await c.initialize();
+        if (!mounted || seq != _seq) {
+          if (_c == c) _c = null;
+          await c.dispose();
+          return;
+        }
+        c.addListener(() {
+          if (!mounted || _c != c) return;
+          final v = c.value;
+          if (!_done &&
+              v.duration > Duration.zero &&
+              v.position >= v.duration &&
+              !v.isPlaying) {
+            _done = true;
+            _onComplete();
+          }
+          setState(() {});
+        });
+        await c.play();
+        if (mounted && seq == _seq) setState(() => _ready = true);
+      } else {
+        final a = ap.AudioPlayer();
+        _a = a;
+        await a.setReleaseMode(ap.ReleaseMode.stop);
+        _subs.addAll([
+          a.onPositionChanged.listen((d) {
+            if (mounted && _a == a) setState(() => _aPos = d);
+          }),
+          a.onDurationChanged.listen((d) {
+            if (mounted && _a == a) setState(() => _aDur = d);
+          }),
+          a.onPlayerStateChanged.listen((st) {
+            if (mounted && _a == a) {
+              setState(() => _aPlaying = st == ap.PlayerState.playing);
+            }
+          }),
+          a.onPlayerComplete.listen((_) {
+            if (mounted && _a == a) {
+              setState(() {
+                _aPlaying = false;
+                _aPos = Duration.zero;
+              });
+              _onComplete();
+            }
+          }),
+        ]);
+        await a.setSource(ap.DeviceFileSource(f.path));
+        await a.resume();
+        if (!mounted || seq != _seq) return;
+        setState(() => _ready = true);
+        _fgs(true); // jaga audio tetap jalan saat aplikasi ditinggalkan
       }
-      c.addListener(() {
-        if (mounted) setState(() {});
-      });
-      await c.play();
-      if (mounted) setState(() => _ready = true);
     } catch (e) {
-      if (mounted) setState(() => _err = '$e');
+      if (mounted && seq == _seq) setState(() => _err = '$e');
+    }
+  }
+
+  void _onComplete() {
+    if (_repeat) {
+      _replay();
+      return;
+    }
+    if (_hasQueue && _i + 1 < widget.queue.length) {
+      _start(_i + 1); // putar otomatis item berikutnya
+      return;
+    }
+    _fgs(false);
+  }
+
+  Future<void> _replay() async {
+    _done = false;
+    final a = _a;
+    if (a != null) {
+      await a.seek(Duration.zero);
+      await a.resume();
+      return;
+    }
+    final c = _c;
+    if (c != null) {
+      await c.seekTo(Duration.zero);
+      await c.play();
     }
   }
 
   @override
   void dispose() {
-    _c?.dispose();
+    _seq++;
+    for (final s in _subs) {
+      s.cancel();
+    }
+    final a = _a;
+    final c = _c;
+    _a = null;
+    _c = null;
+    a?.dispose();
+    c?.dispose();
+    _fgs(false);
     super.dispose();
   }
 
   Future<void> _toggle() async {
+    if (!_ready) return;
+    final a = _a;
+    if (a != null) {
+      if (_aPlaying) {
+        await a.pause();
+      } else {
+        if (_aDur > Duration.zero && _aPos >= _aDur) {
+          await a.seek(Duration.zero);
+        }
+        await a.resume();
+      }
+      return;
+    }
     final c = _c;
-    if (c == null || !_ready) return;
+    if (c == null) return;
     if (c.value.isPlaying) {
       await c.pause();
     } else {
       if (c.value.position >= c.value.duration) await c.seekTo(Duration.zero);
+      _done = false;
       await c.play();
+    }
+  }
+
+  void _seek(double ms) {
+    final d = Duration(milliseconds: ms.round());
+    if (_a != null) {
+      _a!.seek(d);
+    } else {
+      _c?.seekTo(d);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final v = _c?.value;
-    final dur = (v?.duration.inMilliseconds ?? 0).toDouble();
-    final pos = _cl((v?.position.inMilliseconds ?? 0).toDouble(), 0, dur);
-    final playing = v?.isPlaying ?? false;
+    final isAudio = _a != null;
+    final dur = (isAudio
+            ? _aDur.inMilliseconds
+            : (v?.duration.inMilliseconds ?? 0))
+        .toDouble();
+    final pos = _cl(
+      (isAudio ? _aPos.inMilliseconds : (v?.position.inMilliseconds ?? 0))
+          .toDouble(),
+      0,
+      dur,
+    );
+    final playing = isAudio ? _aPlaying : (v?.isPlaying ?? false);
     var ratio = v?.aspectRatio ?? .56;
     if (ratio <= 0) ratio = .56;
+    final multi = widget.queue.length > 1;
 
     return Padding(
       padding: const EdgeInsets.only(top: 8),
@@ -1901,7 +2278,21 @@ class _MediaPlayerState extends State<_MediaPlayer> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (widget.video && _ready)
+          if (_hasQueue)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8, left: 4, right: 4),
+              child: Text(
+                _title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          if (widget.video && _ready && _c != null)
             Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 300),
@@ -1931,7 +2322,10 @@ class _MediaPlayerState extends State<_MediaPlayer> {
                       textAlign: TextAlign.center,
                       style: const TextStyle(color: _muted, fontSize: 13))
                   : (_ready
-                      ? Icon(widget.video ? Icons.movie_rounded : Icons.music_note_rounded,
+                      ? Icon(
+                          widget.video
+                              ? Icons.movie_rounded
+                              : Icons.music_note_rounded,
                           size: 48)
                       : Column(
                           mainAxisSize: MainAxisSize.min,
@@ -1955,9 +2349,7 @@ class _MediaPlayerState extends State<_MediaPlayer> {
             min: 0,
             max: dur <= 0 ? 1 : dur,
             activeColor: Colors.white,
-            onChanged: dur <= 0
-                ? null
-                : (x) => _c?.seekTo(Duration(milliseconds: x.round())),
+            onChanged: dur <= 0 ? null : _seek,
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -1971,14 +2363,39 @@ class _MediaPlayerState extends State<_MediaPlayer> {
               ],
             ),
           ),
-          Center(
-            child: IconButton(
-              iconSize: 46,
-              onPressed: _ready ? _toggle : null,
-              icon: Icon(playing
-                  ? Icons.pause_circle_filled_rounded
-                  : Icons.play_circle_fill_rounded),
-            ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (multi)
+                IconButton(
+                  iconSize: 34,
+                  onPressed: () => _i > 0 ? _start(_i - 1) : _replay(),
+                  icon: const Icon(Icons.skip_previous_rounded),
+                ),
+              IconButton(
+                iconSize: 46,
+                onPressed: _ready ? _toggle : null,
+                icon: Icon(playing
+                    ? Icons.pause_circle_filled_rounded
+                    : Icons.play_circle_fill_rounded),
+              ),
+              if (multi)
+                IconButton(
+                  iconSize: 34,
+                  onPressed:
+                      _i + 1 < widget.queue.length ? () => _start(_i + 1) : null,
+                  icon: const Icon(Icons.skip_next_rounded),
+                ),
+              IconButton(
+                iconSize: 26,
+                tooltip: 'Ulangi',
+                onPressed: () => setState(() => _repeat = !_repeat),
+                icon: Icon(
+                  Icons.repeat_rounded,
+                  color: _repeat ? Colors.white : _muted,
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -1994,43 +2411,84 @@ void _after(VoidCallback fn) {
   Future.delayed(const Duration(milliseconds: 260), fn);
 }
 
-/// Membungkus satu item unduhan dengan menu tekan-lama bawaan paket glass.
-/// Posisi menu diatur otomatis (buka ke atas bila ruang bawah kurang).
+/// Tekan lama pada item unduhan: tampilan kartu TIDAK berubah, hanya muncul
+/// dialog pilihan (Putar, Edit, Kembalikan ke asli, Buka di aplikasi lain).
 Widget tpItemMenu({
   required LibItem item,
   required double radius,
   required void Function(LibItem item) onOpen,
   required void Function(LibItem item) onEdit,
+  required void Function(LibItem item) onRestore,
   required Widget child,
 }) {
   return Builder(
-    builder: (ctx) => GlassContextMenu(
-      rowBorderRadius: radius,
-      menuWidth: 250,
-      backgroundColor: const Color(0xFF16171B),
-      actions: [
-        GlassContextMenuAction(
-          icon: const Icon(Icons.play_circle_outline_rounded),
-          child: const Text('Putar'),
-          onPressed: () => _after(() => onOpen(item)),
-        ),
-        if (item.kind != 'image')
-          GlassContextMenuAction(
-            icon: const Icon(Icons.tune_rounded),
-            child: const Text('Edit'),
-            onPressed: () => _after(() => onEdit(item)),
-          ),
-        GlassContextMenuAction(
-          icon: const Icon(Icons.open_in_new_rounded),
-          child: const Text('Buka di aplikasi lain'),
-          onPressed: () => _after(() {
-            if (ctx.mounted) _openExternal(ctx, item);
-          }),
-        ),
-      ],
+    builder: (ctx) => GestureDetector(
+      onLongPress: () {
+        HapticFeedback.mediumImpact();
+        _showItemMenu(ctx, item, onEdit: onEdit, onRestore: onRestore);
+      },
       child: child,
     ),
   );
+}
+
+Future<void> _showItemMenu(
+  BuildContext host,
+  LibItem item, {
+  required void Function(LibItem item) onEdit,
+  required void Function(LibItem item) onRestore,
+}) {
+  if (_menuOpen) return Future.value();
+  _menuOpen = true;
+  final media = item.kind != 'image';
+  return GlassDialog.show<void>(
+    context: host,
+    barrierDismissible: true,
+    title: item.name,
+    message: 'Pilih tindakan',
+    actions: [
+      if (media)
+        GlassDialogAction(
+          label: 'Putar',
+          isPrimary: true,
+          onPressed: () {
+            Navigator.of(host).pop();
+            _after(() {
+              if (host.mounted) _playInApp(host, item);
+            });
+          },
+        ),
+      if (media)
+        GlassDialogAction(
+          label: 'Edit',
+          onPressed: () {
+            Navigator.of(host).pop();
+            _after(() => onEdit(item));
+          },
+        ),
+      if (media && _Bk.has(item.uri))
+        GlassDialogAction(
+          label: 'Kembalikan ke asli',
+          onPressed: () {
+            Navigator.of(host).pop();
+            _after(() => onRestore(item));
+          },
+        ),
+      GlassDialogAction(
+        label: 'Buka di aplikasi lain',
+        onPressed: () {
+          Navigator.of(host).pop();
+          _after(() {
+            if (host.mounted) _openExternal(host, item);
+          });
+        },
+      ),
+      GlassDialogAction(
+        label: 'Batal',
+        onPressed: () => Navigator.of(host).pop(),
+      ),
+    ],
+  ).whenComplete(() => _menuOpen = false);
 }
 
 Future<void> _runFfmpeg(List<String> args) async {
@@ -2105,33 +2563,194 @@ Future<void> _ffEdit(
   ]);
 }
 
-/// Nama hasil edit yang belum dipakai: nama-edit.mp4, nama-edit2.mp4, ...
-String _editName(LibItem item, List<LibItem> existing) {
-  final dot = item.name.lastIndexOf('.');
-  var base = dot > 0 ? item.name.substring(0, dot) : item.name;
-  base = base.replaceFirst(RegExp(r'-edit\d*$'), '');
-  final ext = item.kind == 'audio' ? 'm4a' : 'mp4';
-  final used = {
-    for (final i in existing)
-      if (i.folder == item.folder) i.name,
-  };
-  var name = '$base-edit.$ext';
-  var n = 2;
-  while (used.contains(name)) {
-    name = '$base-edit$n.$ext';
-    n++;
+/// Cadangan file asli, disimpan di penyimpanan privat aplikasi (bukan galeri).
+/// Satu cadangan per file; dihapus saat "Kembalikan ke asli".
+class _Bk {
+  static final Map<String, Map<String, String>> _m = {};
+  static bool has(String uri) => _m.containsKey(uri);
+  static Map<String, String>? of(String uri) => _m[uri];
+
+  static Future<File> _file() async => File(
+      '${(await getApplicationSupportDirectory()).path}/originals.json');
+
+  static Future<Directory> dir() async {
+    final d = Directory(
+        '${(await getApplicationSupportDirectory()).path}/originals');
+    if (!await d.exists()) await d.create(recursive: true);
+    return d;
   }
-  return name;
+
+  static Future<void> load() async {
+    try {
+      final f = await _file();
+      if (!await f.exists()) return;
+      final j = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      _m
+        ..clear()
+        ..addAll({
+          for (final e in j.entries)
+            e.key: Map<String, String>.from(e.value as Map),
+        });
+    } catch (_) {}
+  }
+
+  static Future<void> _save() async {
+    try {
+      await (await _file()).writeAsString(jsonEncode(_m));
+    } catch (_) {}
+  }
+
+  static Future<void> put(String uri, Map<String, String> v) async {
+    _m[uri] = v;
+    await _save();
+  }
+
+  static Future<void> rekey(String from, String to) async {
+    if (from == to) return;
+    final v = _m.remove(from);
+    if (v != null) {
+      _m[to] = v;
+      await _save();
+    }
+  }
+
+  static Future<void> drop(String uri) async {
+    final v = _m.remove(uri);
+    if (v != null) {
+      try {
+        await File(v['file']!).delete();
+      } catch (_) {}
+      await _save();
+    }
+  }
 }
 
-/// Editor unduhan. Aslinya tidak diubah: hasil edit disimpan sebagai file baru,
-/// dan semua pilihan bisa dikembalikan ke Normal sebelum disimpan.
+/// Mengganti isi [old] dengan file [src].
+/// Nama sama -> menimpa file yang sama (tanpa duplikat).
+/// Nama beda (mis. .mp3 -> .m4a) -> simpan baru lalu hapus yang lama.
+Future<LibItem> _replaceItem(
+  LibItem old,
+  String src,
+  String newName,
+  String mime,
+) async {
+  final sub = old.folder.isEmpty ? 'Toolpack/Edit' : old.folder;
+  final same = newName.toLowerCase() == old.name.toLowerCase();
+  if (same && old.uri.isNotEmpty) {
+    try {
+      await _native.invokeMethod('overwrite', {'uri': old.uri, 'path': src});
+      return LibItem(
+        name: old.name,
+        path: old.path,
+        uri: old.uri,
+        kind: old.kind,
+        folder: old.folder,
+      );
+    } catch (_) {
+      // Tidak boleh menimpa (bukan dibuat aplikasi ini): simpan sebagai baru.
+    }
+  }
+  final r = await _native.invokeMapMethod<String, String>('save', {
+    'path': src,
+    'sub': sub,
+    'name': newName,
+    'mime': mime,
+  });
+  final neu = LibItem(
+    name: r?['name'] ?? newName,
+    path: r?['path'] ?? '',
+    uri: r?['uri'] ?? '',
+    kind: old.kind,
+    folder: sub,
+  );
+  if (neu.uri != old.uri && old.uri.isNotEmpty) {
+    try {
+      await _native.invokeMethod('delete', {'uri': old.uri});
+    } catch (_) {}
+  }
+  return neu;
+}
+
+Future<void> _notice(BuildContext host, String title, String msg) {
+  return GlassDialog.show<void>(
+    context: host,
+    title: title,
+    message: msg,
+    actions: [
+      GlassDialogAction(
+        label: 'OK',
+        isPrimary: true,
+        onPressed: () => Navigator.of(host).pop(),
+      ),
+    ],
+  );
+}
+
+/// Kembalikan file ke versi asli dari cadangan.
+Future<void> restoreOriginal(
+  BuildContext host,
+  LibItem item, {
+  required void Function(LibItem old, LibItem neu) onDone,
+}) {
+  final rec = _Bk.of(item.uri);
+  if (rec == null || _restoreOpen) return Future.value();
+  _restoreOpen = true;
+
+  Future<void> run() async {
+    try {
+      final bf = File(rec['file']!);
+      if (!await bf.exists()) {
+        await _Bk.drop(item.uri);
+        if (host.mounted) {
+          await _notice(host, 'Cadangan hilang',
+              'File asli tidak ditemukan lagi, jadi tidak bisa dikembalikan.');
+        }
+        return;
+      }
+      final neu = await _replaceItem(
+        item,
+        bf.path,
+        rec['name'] ?? item.name,
+        rec['mime'] ?? item.mime,
+      );
+      await _Bk.drop(item.uri);
+      onDone(item, neu);
+    } catch (e) {
+      if (host.mounted) await _notice(host, 'Gagal mengembalikan', '$e');
+    }
+  }
+
+  return GlassDialog.show<void>(
+    context: host,
+    title: 'Kembalikan ke asli?',
+    message: 'Hasil edit akan diganti dengan file aslinya.',
+    actions: [
+      GlassDialogAction(
+        label: 'Kembalikan',
+        isPrimary: true,
+        onPressed: () {
+          Navigator.of(host).pop();
+          run();
+        },
+      ),
+      GlassDialogAction(
+        label: 'Batal',
+        onPressed: () => Navigator.of(host).pop(),
+      ),
+    ],
+  ).whenComplete(() => _restoreOpen = false);
+}
+
+/// Editor unduhan. Hasil edit MENIMPA file aslinya (tidak ada duplikat).
+/// File asli disimpan satu kali sebagai cadangan privat, supaya tombol
+/// "Kembalikan ke asli" di menu tekan-lama bisa memulihkannya.
 Future<void> openEditor(
   BuildContext host,
   LibItem item, {
-  required List<LibItem> existing,
-  required void Function(LibItem item) onSaved,
+  required void Function(LibItem old, LibItem neu) onDone,
 }) {
+  if (_editorOpen) return Future.value();
+  _editorOpen = true;
   final spec = EditSpec();
   final status = ValueNotifier<String>('');
   final isVideo = item.kind == 'video';
@@ -2175,27 +2794,58 @@ Future<void> openEditor(
     }
     busy = true;
     status.value = 'Memproses (FFmpeg)...';
+    File? backup;
     try {
       final tmp = await getTemporaryDirectory();
-      final name = _editName(item, existing);
-      final out = '${tmp.path}/$name';
+      final ext = isVideo ? 'mp4' : 'm4a';
+      final dot = item.name.lastIndexOf('.');
+      final base = dot > 0 ? item.name.substring(0, dot) : item.name;
+      final newName = '$base.$ext';
+      final out = '${tmp.path}/edit-${DateTime.now().millisecondsSinceEpoch}.$ext';
+
       await _ffEdit(item, spec, out, preview: false);
-      final sub = item.folder.isEmpty ? 'Toolpack/Edit' : item.folder;
-      final r = await _native.invokeMapMethod<String, String>('save', {
-        'path': out,
-        'sub': sub,
-        'name': name,
-        'mime': isVideo ? 'video/mp4' : 'audio/mp4',
-      });
-      onSaved(LibItem(
-        name: name,
-        path: r?['path'] ?? '',
-        uri: r?['uri'] ?? '',
-        kind: item.kind,
-        folder: sub,
-      ));
+      final outFile = File(out);
+      if (!await outFile.exists() || await outFile.length() == 0) {
+        throw Exception('Hasil edit kosong (FFmpeg tidak menghasilkan file)');
+      }
+
+      // Cadangan file asli: hanya sekali (edit berikutnya memakai yang sama).
+      final hadBackup = _Bk.has(item.uri);
+      Map<String, String>? rec;
+      if (!hadBackup) {
+        status.value = 'Menyimpan cadangan asli...';
+        final src = await _resolveItemFile(item);
+        final dir = await _Bk.dir();
+        backup = await src.copy(
+            '${dir.path}/${DateTime.now().millisecondsSinceEpoch}-${item.name}');
+        rec = {
+          'file': backup.path,
+          'name': item.name,
+          'mime': item.mime,
+        };
+      }
+
+      status.value = 'Menimpa file...';
+      final neu = await _replaceItem(
+        item,
+        out,
+        newName,
+        isVideo ? 'video/mp4' : 'audio/mp4',
+      );
+      if (hadBackup) {
+        await _Bk.rekey(item.uri, neu.uri);
+      } else {
+        await _Bk.put(neu.uri, rec!);
+      }
+      try {
+        await outFile.delete();
+      } catch (_) {}
+      onDone(item, neu);
       if (host.mounted) Navigator.of(host).pop();
     } catch (e) {
+      try {
+        await backup?.delete();
+      } catch (_) {}
       status.value = 'Gagal: $e';
     } finally {
       busy = false;
@@ -2221,7 +2871,7 @@ Future<void> openEditor(
         },
       ),
     ],
-  );
+  ).whenComplete(() => _editorOpen = false);
 }
 
 class _EditorBody extends StatelessWidget {
@@ -2302,7 +2952,7 @@ class _EditorBody extends StatelessWidget {
                 selected: edit.style,
                 onPick: (i) => edit.update(style: i),
               ),
-              _label('Tempo dan nada'),
+              _label('Tempo, nada, volume, bass'),
               _TempoBody(edit: edit),
               const SizedBox(height: 14),
               Row(
@@ -2342,11 +2992,13 @@ class HomePage extends StatefulWidget {
     required this.onSaved,
     required this.onOpen,
     required this.onEdit,
+    required this.onRestore,
   });
   final List<LibItem> items;
   final void Function(LibItem item) onSaved;
   final void Function(LibItem item) onOpen;
   final void Function(LibItem item) onEdit;
+  final void Function(LibItem item) onRestore;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -2511,6 +3163,7 @@ class _HomePageState extends State<HomePage> {
                       radius: 26,
                       onOpen: widget.onOpen,
                       onEdit: widget.onEdit,
+                      onRestore: widget.onRestore,
                       child: TpPressable(
                       onTap: () => widget.onOpen(it),
                       child: Container(
@@ -2675,11 +3328,13 @@ class LibraryPage extends StatelessWidget {
     required this.items,
     required this.onOpen,
     required this.onEdit,
+    required this.onRestore,
     required this.onRefresh,
   });
   final List<LibItem> items;
   final void Function(LibItem item) onOpen;
   final void Function(LibItem item) onEdit;
+  final void Function(LibItem item) onRestore;
   final Future<void> Function() onRefresh;
 
   @override
@@ -2731,6 +3386,7 @@ class LibraryPage extends StatelessWidget {
           radius: 28,
           onOpen: onOpen,
           onEdit: onEdit,
+          onRestore: onRestore,
           child: TpPressable(
             onTap: () => onOpen(it),
             child: _Card(
@@ -2939,6 +3595,33 @@ class _TempoBody extends StatelessWidget {
               divisions: 24,
               activeColor: Colors.white,
               onChanged: (v) => edit.update(semis: v),
+            ),
+          ),
+          const SizedBox(height: 8),
+          _label('Volume', '${(edit.volume * 100).round()}%'),
+          SizedBox(
+            width: double.infinity,
+            child: CupertinoSlider(
+              value: edit.volume,
+              min: 0,
+              max: 3.0,
+              divisions: 60,
+              activeColor: Colors.white,
+              onChanged: (v) => edit.update(volume: v),
+            ),
+          ),
+          const SizedBox(height: 8),
+          _label('Bass',
+              '${edit.bass >= 0 ? '+' : ''}${edit.bass.round()} dB'),
+          SizedBox(
+            width: double.infinity,
+            child: CupertinoSlider(
+              value: edit.bass,
+              min: -10,
+              max: 15,
+              divisions: 25,
+              activeColor: Colors.white,
+              onChanged: (v) => edit.update(bass: v),
             ),
           ),
         ],
@@ -3313,7 +3996,7 @@ class _TikTokCardState extends State<TikTokCard> {
       'mime': mime,
     });
     return LibItem(
-      name: name,
+      name: r?['name'] ?? name,
       path: r?['path'] ?? '',
       uri: r?['uri'] ?? '',
       kind: kind,
