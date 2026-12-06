@@ -3016,18 +3016,30 @@ class _EditorBody extends StatelessWidget {
 // ===========================================================================
 
 const int _cW = 720, _cH = 1280, _cFps = 24;
-const double _cardX = 62, _cardY = 120, _cardW = 596, _cardH = 1000;
-const double _coverX = 102, _coverY = 160, _coverS = 516;
-const double _titleX = 102, _titleY = 700, _titleW = 438, _titleH = 56;
-const int _eqW = 72, _eqH = 44;
-const double _eqX = 546, _eqY = 706;
-const double _artistY = 762;
-const double _progX = 102, _progY = 840, _progW = 516, _progH = 8;
-const double _timeY = 858, _timeW = 516, _timeH = 34;
-const double _ctrlY = 950;
-const double _volY = 1018;
-const double _pillY = 1082;
-const double _marqueeSpeed = 50; // piksel per detik
+// Kartu: lebih kecil & jauh dari tepi layar (lebar ~76%).
+const double _cardX = 86, _cardY = 118, _cardW = 548, _cardH = 981;
+const double _padIn = 41;
+const double _inX = _cardX + _padIn; // tepi kiri isi kartu
+const double _inW = _cardW - 2 * _padIn; // lebar isi kartu (= sampul 1:1)
+const double _coverX = _inX, _coverY = _cardY + _padIn, _coverS = _inW;
+// Bar beat: kecil, rata kanan.
+const int _eqW = 44, _eqH = 26;
+const double _eqX = _inX + _inW - _eqW;
+// Judul: jauh dari sampul, berhenti sebelum bar beat (jarak ~40 px).
+const double _titleCy = 688;
+const double _titleH = 44;
+const double _titleX = _inX;
+const double _titleY = _titleCy - _titleH / 2;
+const double _titleW = _inW - _eqW - 40;
+const double _eqY = _titleCy + 15 - _eqH / 2;
+const double _artistCy = 719;
+const double _progX = _inX, _progW = _inW, _progH = 9, _progY = 770;
+const double _timeY = 796, _timeW = _inW, _timeH = 24;
+const double _ctrlY = 871;
+const double _volY = 971;
+const double _pillY = 1036;
+const double _marqueeSpeed = 42; // piksel per detik
+const double _marqueeHold = 1.2; // judul diam dulu sebelum bergerak
 
 String _cardWmMemo = '';
 
@@ -3100,13 +3112,16 @@ Future<ui.Image> _cropSquare(
 }
 
 void _drawSpeaker(Canvas c, Offset o, Color color, {bool waves = false}) {
+  c.save();
+  c.translate(o.dx, o.dy);
+  c.scale(.72);
   final p = Path()
-    ..moveTo(o.dx, o.dy - 6)
-    ..lineTo(o.dx + 8, o.dy - 6)
-    ..lineTo(o.dx + 17, o.dy - 14)
-    ..lineTo(o.dx + 17, o.dy + 14)
-    ..lineTo(o.dx + 8, o.dy + 6)
-    ..lineTo(o.dx, o.dy + 6)
+    ..moveTo(0, -6)
+    ..lineTo(8, -6)
+    ..lineTo(17, -14)
+    ..lineTo(17, 14)
+    ..lineTo(8, 6)
+    ..lineTo(0, 6)
     ..close();
   c.drawPath(p, Paint()..color = color);
   if (waves) {
@@ -3117,7 +3132,7 @@ void _drawSpeaker(Canvas c, Offset o, Color color, {bool waves = false}) {
       ..color = color;
     for (final r in [9.0, 16.0]) {
       c.drawArc(
-        Rect.fromCircle(center: Offset(o.dx + 17, o.dy), radius: r),
+        Rect.fromCircle(center: const Offset(17, 0), radius: r),
         -0.85,
         1.7,
         false,
@@ -3125,29 +3140,39 @@ void _drawSpeaker(Canvas c, Offset o, Color color, {bool waves = false}) {
       );
     }
   }
+  c.restore();
 }
 
+/// Ikon AirPlay ala iPhone: dua cincin terbuka di bawah + segitiga di tengah-bawah.
 void _drawAirplay(Canvas c, Offset o) {
-  final st = Paint()
+  final ring = Paint()
     ..style = PaintingStyle.stroke
-    ..strokeWidth = 3.4
+    ..strokeWidth = 2.6
     ..strokeCap = StrokeCap.round
     ..color = Colors.white;
-  final cc = Offset(o.dx, o.dy - 3);
-  for (final r in [20.0, 11.0]) {
-    c.drawArc(Rect.fromCircle(center: cc, radius: r), 2.62, 4.19, false, st);
+  final cc = Offset(o.dx, o.dy - 2);
+  for (final r in [13.5, 8.2]) {
+    c.drawArc(Rect.fromCircle(center: cc, radius: r), 2.18, 5.06, false, ring);
   }
   final tri = Path()
-    ..moveTo(o.dx - 9, o.dy + 17)
-    ..lineTo(o.dx + 9, o.dy + 17)
-    ..lineTo(o.dx, o.dy + 4)
+    ..moveTo(o.dx - 8.5, o.dy + 12.5)
+    ..lineTo(o.dx + 8.5, o.dy + 12.5)
+    ..lineTo(o.dx, o.dy + 2.5)
     ..close();
   c.drawPath(tri, Paint()..color = Colors.white);
+  c.drawPath(
+    tri,
+    Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.8
+      ..strokeJoin = StrokeJoin.round
+      ..color = Colors.white,
+  );
 }
 
 void _drawArrows(Canvas c, double cx, double cy, bool left) {
-  const s = 26.0;
-  const w = 30.0;
+  const s = 16.0;
+  const w = 29.0;
   final p = Path();
   if (left) {
     p
@@ -3175,7 +3200,7 @@ void _drawArrows(Canvas c, double cx, double cy, bool left) {
     p,
     Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 7
+      ..strokeWidth = 5
       ..strokeJoin = StrokeJoin.round
       ..color = Colors.white,
   );
@@ -3211,7 +3236,7 @@ Future<Uint8List> _renderCardBase(ui.Image cover, String artist, String wm) {
     // 2) kartu kaca gelap
     final card = RRect.fromRectAndRadius(
       Rect.fromLTWH(_cardX, _cardY, _cardW, _cardH),
-      const Radius.circular(56),
+      const Radius.circular(46),
     );
     c.drawRRect(card, Paint()..color = const Color(0xB0121212));
     c.save();
@@ -3221,7 +3246,7 @@ Future<Uint8List> _renderCardBase(ui.Image cover, String artist, String wm) {
       Paint()
         ..shader = ui.Gradient.linear(
           const Offset(0, _cardY),
-          const Offset(0, _cardY + 260),
+          const Offset(0, _cardY + 230),
           const [Color(0x24FFFFFF), Color(0x00FFFFFF)],
         ),
     );
@@ -3237,7 +3262,7 @@ Future<Uint8List> _renderCardBase(ui.Image cover, String artist, String wm) {
     // 3) sampul 1:1
     final cr = RRect.fromRectAndRadius(
       Rect.fromLTWH(_coverX, _coverY, _coverS, _coverS),
-      const Radius.circular(30),
+      const Radius.circular(24),
     );
     c.drawRRect(
       cr.shift(const Offset(0, 10)),
@@ -3257,39 +3282,40 @@ Future<Uint8List> _renderCardBase(ui.Image cover, String artist, String wm) {
 
     // 4) penulis
     if (artist.isNotEmpty) {
-      _tpOne(artist, 34, FontWeight.w500, const Color(0x99FFFFFF),
-              maxWidth: 440)
-          .paint(c, const Offset(_coverX, _artistY));
+      final tp = _tpOne(artist, 27, FontWeight.w500, const Color(0x99FFFFFF),
+          maxWidth: _inW);
+      tp.paint(c, Offset(_coverX, _artistCy - tp.height / 2));
     }
 
     // 5) trek progress (isinya jalan lewat FFmpeg)
     c.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromLTWH(_progX, _progY, _progW, _progH),
-        const Radius.circular(4),
+        const Radius.circular(4.5),
       ),
       Paint()..color = const Color(0x40FFFFFF),
     );
 
-    // 6) tombol: mundur, jeda, maju
-    _drawArrows(c, 205, _ctrlY, true);
-    _drawArrows(c, 515, _ctrlY, false);
-    for (final dx in [-17.0, 17.0]) {
+    // 6) tombol: mundur, jeda, maju (kecil, jarak lega)
+    _drawArrows(c, 360 - 148, _ctrlY, true);
+    _drawArrows(c, 360 + 148, _ctrlY, false);
+    for (final dx in [-13.5, 13.5]) {
       c.drawRRect(
         RRect.fromRectAndRadius(
           Rect.fromCenter(
-              center: Offset(360 + dx, _ctrlY), width: 20, height: 68),
-          const Radius.circular(6),
+              center: Offset(360 + dx, _ctrlY), width: 17, height: 57),
+          const Radius.circular(5),
         ),
         Paint()..color = Colors.white,
       );
     }
 
     // 7) volume (hiasan)
-    _drawSpeaker(c, const Offset(108, _volY), const Color(0x80FFFFFF));
-    _drawSpeaker(c, const Offset(578, _volY), const Color(0xCCFFFFFF),
+    _drawSpeaker(c, Offset(_cardX + 44, _volY), const Color(0x80FFFFFF));
+    _drawSpeaker(c, Offset(_cardX + 467, _volY), const Color(0xCCFFFFFF),
         waves: true);
-    const vx = 150.0, vw = 400.0;
+    final vx = _cardX + 89;
+    const vw = 354.0;
     c.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromLTWH(vx, _volY - 6, vw, 12),
@@ -3305,20 +3331,20 @@ Future<Uint8List> _renderCardBase(ui.Image cover, String artist, String wm) {
       Paint()..color = const Color(0xCCFFFFFF),
     );
 
-    // 8) pil: ikon AirPlay + teks watermark (menggantikan tulisan "iPhone")
+    // 8) pil kecil: ikon AirPlay + teks watermark (pengganti tulisan "iPhone")
     if (wm.isNotEmpty) {
-      final tp = _tpOne(wm, 30, FontWeight.w600, Colors.white, maxWidth: 360);
-      final pw = 28 + 44 + 12 + tp.width + 34;
+      final tp = _tpOne(wm, 24, FontWeight.w600, Colors.white, maxWidth: 300);
+      final pw = 20 + 30 + 9 + tp.width + 24;
       final px = (_cW - pw) / 2;
       c.drawRRect(
         RRect.fromRectAndRadius(
-          Rect.fromLTWH(px, _pillY - 31, pw, 62),
-          const Radius.circular(31),
+          Rect.fromLTWH(px, _pillY - 28.5, pw, 57),
+          const Radius.circular(28.5),
         ),
-        Paint()..color = const Color(0x40FFFFFF),
+        Paint()..color = const Color(0x3AFFFFFF),
       );
-      _drawAirplay(c, Offset(px + 28 + 22, _pillY));
-      tp.paint(c, Offset(px + 28 + 44 + 12, _pillY - tp.height / 2));
+      _drawAirplay(c, Offset(px + 20 + 15, _pillY));
+      tp.paint(c, Offset(px + 20 + 30 + 9, _pillY - tp.height / 2));
     }
   });
 }
@@ -3336,7 +3362,7 @@ Future<_TitleImgs> _renderTitle(String raw) async {
     text: TextSpan(
       text: text,
       style: const TextStyle(
-        fontSize: 42,
+        fontSize: 31,
         fontWeight: FontWeight.w800,
         color: Colors.white,
         height: 1.1,
@@ -3350,10 +3376,13 @@ Future<_TitleImgs> _renderTitle(String raw) async {
         (c) => tp.paint(c, Offset(0, y)));
     return _TitleImgs(png, null, 0);
   }
-  final period = (tp.width + 110).ceil();
-  final png = await _pngOf(period * 2, _titleH.toInt(), (c) {
-    tp.paint(c, Offset(0, y));
-    tp.paint(c, Offset(period.toDouble(), y));
+  // Teks dimulai setelah zona pudar kiri (lead), supaya huruf pertama tidak
+  // tampak kabur/glitch di awal video.
+  const lead = 26.0;
+  final period = (tp.width + 90).ceil();
+  final png = await _pngOf((lead + period * 2).ceil(), _titleH.toInt(), (c) {
+    tp.paint(c, Offset(lead, y));
+    tp.paint(c, Offset(lead + period.toDouble(), y));
   });
   final mask = await _pngOf(_titleW.toInt(), _titleH.toInt(), (c) {
     c.drawRect(
@@ -3368,7 +3397,7 @@ Future<_TitleImgs> _renderTitle(String raw) async {
             Color(0xFFFFFFFF),
             Color(0xFF000000),
           ],
-          const [0, .06, .94, 1],
+          const [0, .063, .937, 1],
         ),
     );
   });
@@ -3390,12 +3419,12 @@ double _goertzel(Int16List x, int start, int n, double f, int sr) {
 
 void _rasterEq(Uint8List buf, List<double> lv) {
   buf.fillRange(0, buf.length, 0);
-  const bw = 7.0, gap = 5.0;
+  const bw = 4.0, gap = 3.4;
   const total = 6 * bw + 5 * gap;
   final x0 = (_eqW - total) / 2;
   const cy = _eqH / 2;
   for (var b = 0; b < 6; b++) {
-    final len = 5.0 + (_eqH - 6.0 - 5.0) * lv[b];
+    final len = 4.5 + (_eqH - 5.0 - 4.5) * lv[b];
     final hl = math.max(0.0, len / 2 - bw / 2);
     final cx = x0 + b * (bw + gap) + bw / 2;
     final px0 = math.max(0, (cx - bw / 2 - 2).floor());
@@ -3687,12 +3716,12 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
       st('Membuat label waktu...');
       final n = dur.ceil();
       for (var i = 0; i < n; i++) {
-        final left = _tpOne(_mmss(i), 25, FontWeight.w600, const Color(0xB3FFFFFF));
-        final right = _tpOne('-${_mmss(math.max(0, (dur - i).round()))}', 25,
+        final left = _tpOne(_mmss(i), 17, FontWeight.w600, const Color(0xB3FFFFFF));
+        final right = _tpOne('-${_mmss(math.max(0, (dur - i).round()))}', 17,
             FontWeight.w600, const Color(0xB3FFFFFF));
         final png = await _pngOf(_timeW.toInt(), _timeH.toInt(), (c) {
-          left.paint(c, const Offset(0, 2));
-          right.paint(c, Offset(_timeW - right.width, 2));
+          left.paint(c, Offset(0, (_timeH - left.height) / 2));
+          right.paint(c, Offset(_timeW - right.width, (_timeH - right.height) / 2));
         });
         await File('${dir.path}/t_${i.toString().padLeft(4, '0')}.png')
             .writeAsBytes(png);
@@ -3709,7 +3738,7 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
         if (marquee) ...[
           'color=c=black@0.0:s=${_titleW.toInt()}x${_titleH.toInt()}:r=$_cFps,format=rgba[tc]',
           '[5:v]format=rgba[tt]',
-          "[tc][tt]overlay=x='-mod(t*$_marqueeSpeed,${ti.period})':y=0:format=auto,format=rgba,split[ta][tb]",
+          "[tc][tt]overlay=x='-mod(max(t-$_marqueeHold,0)*$_marqueeSpeed,${ti.period})':y=0:format=auto,format=rgba,split[ta][tb]",
           '[ta]alphaextract[al]',
           '[6:v]format=gray[mk]',
           '[al][mk]blend=all_mode=multiply[am]',
