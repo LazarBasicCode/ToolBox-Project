@@ -8,7 +8,7 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:audioplayers/audioplayers.dart' as ap;
 import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_kit.dart';
-import 'package:flutter/cupertino.dart' show CupertinoSlider;
+import 'package:flutter/cupertino.dart' show CupertinoSlider, CupertinoSwitch;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
@@ -3016,6 +3016,9 @@ class _EditorBody extends StatelessWidget {
 // ===========================================================================
 
 const int _cW = 720, _cH = 1280, _cFps = 24;
+// Kanvas dibuat lebih besar 8 px di tiap sisi (overscan). Video akhir dipotong
+// (crop) dari kanvas ini; saat bergoyang, jendela potong yang digeser.
+const int _ov = 8, _baseW = 736, _baseH = 1296;
 // Kartu: lebih kecil & jauh dari tepi layar (lebar ~76%).
 const double _cardX = 86, _cardY = 118, _cardW = 548, _cardH = 981;
 const double _padIn = 41;
@@ -3023,22 +3026,18 @@ const double _inX = _cardX + _padIn; // tepi kiri isi kartu
 const double _inW = _cardW - 2 * _padIn; // lebar isi kartu (= sampul 1:1)
 const double _coverX = _inX, _coverY = _cardY + _padIn, _coverS = _inW;
 // Bar beat: kecil, rata kanan.
-// Kotak grup (kartu + 12 px): seluruh isi kartu digeser bersama saat bergoyang.
-const int _gx = 74, _gy = 106, _gw = 572, _gh = 1005;
-int _rx(double x) => (x - _gx).round();
-int _ry(double y) => (y - _gy).round();
 const int _eqW = 44, _eqH = 36;
 const double _eqX = _inX + _inW - _eqW;
-// Judul: jauh dari sampul, berhenti sebelum bar beat (jarak ~40 px).
+// Judul: jauh dari sampul, berhenti sebelum bar beat.
 const double _titleCy = 688;
 const double _titleH = 44;
 const double _titleX = _inX;
 const double _titleY = _titleCy - _titleH / 2;
-const double _titleW = _inW - _eqW - 40;
+const double _titleW = 384;
 const double _eqY = _titleCy + 15 - _eqH / 2;
 const double _artistCy = 719;
 const double _progX = _inX, _progW = _inW, _progH = 9, _progY = 770;
-const double _timeY = 796, _timeW = _inW, _timeH = 24;
+const double _timeY = 796;
 const double _ctrlY = 871;
 const double _volY = 971;
 const double _pillY = 1036;
@@ -3210,15 +3209,20 @@ void _drawArrows(Canvas c, double cx, double cy, bool left) {
   );
 }
 
-/// Latar: gambar yang sama diperbesar memenuhi layar lalu di-blur (diam).
-Future<Uint8List> _renderCardBg(ui.Image cover) {
-  return _pngOf(_cW, _cH, (c) {
-    final frame = Rect.fromLTWH(0, 0, _cW.toDouble(), _cH.toDouble());
+/// Gambar dasar 736x1296: latar (gambar di-zoom + blur) + kartu kaca + semua
+/// bagian yang diam. Hanya bagian dinamis yang ditempel FFmpeg di atasnya.
+Future<ui.Image> _renderBaseImage(ui.Image cover, String artist, String wm) {
+  final rec = ui.PictureRecorder();
+  final c = Canvas(
+    rec,
+    Rect.fromLTWH(0, 0, _baseW.toDouble(), _baseH.toDouble()),
+  );
+    final frame = Rect.fromLTWH(0, 0, _baseW.toDouble(), _baseH.toDouble());
     final side = cover.width.toDouble();
     final full = Rect.fromLTWH(0, 0, side, side);
 
     // 1) latar: gambar yang sama, diperbesar memenuhi layar, lalu di-blur
-    final k = (_cH / side) * 1.25;
+    final k = (_baseH / side) * 1.25;
     c.saveLayer(
       frame,
       Paint()
@@ -3236,17 +3240,9 @@ Future<Uint8List> _renderCardBg(ui.Image cover) {
     );
     c.restore();
     c.drawRect(frame, Paint()..color = const Color(0x40000000));
-  });
-}
 
-/// Kartu kaca + semua bagian yang diam. Transparan di luar kartu, dan ikut
-/// bergoyang mengikuti beat.
-Future<Uint8List> _renderCardLayer(ui.Image cover, String artist, String wm) {
-  return _pngOf(_gw, _gh, (c) {
-    c.translate(-_gx.toDouble(), -_gy.toDouble());
-    final side = cover.width.toDouble();
-    final full = Rect.fromLTWH(0, 0, side, side);
-
+    // semua bagian kartu digeser 8 px (overscan)
+    c.translate(_ov.toDouble(), _ov.toDouble());
     // 2) kartu kaca gelap
     final card = RRect.fromRectAndRadius(
       Rect.fromLTWH(_cardX, _cardY, _cardW, _cardH),
@@ -3360,14 +3356,13 @@ Future<Uint8List> _renderCardLayer(ui.Image cover, String artist, String wm) {
       _drawAirplay(c, Offset(px + 20 + 15, _pillY));
       tp.paint(c, Offset(px + 20 + 30 + 9, _pillY - tp.height / 2));
     }
-  });
+  return rec.endRecording().toImage(_baseW, _baseH);
 }
 
 class _TitleImgs {
-  _TitleImgs(this.title, this.mask, this.period);
+  _TitleImgs(this.title, this.period);
   final Uint8List title;
-  final Uint8List? mask; // null = judul muat, tidak bergerak
-  final int period;
+  final int period; // 0 = judul muat, tidak bergerak
 }
 
 Future<_TitleImgs> _renderTitle(String raw) async {
@@ -3388,34 +3383,34 @@ Future<_TitleImgs> _renderTitle(String raw) async {
   if (tp.width <= _titleW) {
     final png = await _pngOf(_titleW.toInt(), _titleH.toInt(),
         (c) => tp.paint(c, Offset(0, y)));
-    return _TitleImgs(png, null, 0);
+    return _TitleImgs(png, 0);
   }
-  // Teks dimulai setelah zona pudar kiri (lead), supaya huruf pertama tidak
-  // tampak kabur/glitch di awal video.
+  // Teks dimulai setelah zona pudar kiri (lead). Dua salinan berurutan supaya
+  // gerakannya berulang mulus. Lebar dibulatkan ke kelipatan 64.
   const lead = 26.0;
   final period = (tp.width + 90).ceil();
-  final png = await _pngOf((lead + period * 2).ceil(), _titleH.toInt(), (c) {
+  final w = (((lead + period * 2).ceil() + 63) ~/ 64) * 64;
+  final png = await _pngOf(w, _titleH.toInt(), (c) {
     tp.paint(c, Offset(lead, y));
     tp.paint(c, Offset(lead + period.toDouble(), y));
   });
-  final mask = await _pngOf(_titleW.toInt(), _titleH.toInt(), (c) {
+  return _TitleImgs(png, period);
+}
+
+/// Tepi pudar judul: gradasi dari warna kartu (diambil dari gambar dasar) ke
+/// transparan, ditempel di ujung kiri dan kanan jendela judul.
+Future<Uint8List> _edgePng(Color tint, bool rightSide) {
+  return _pngOf(24, _titleH.toInt(), (c) {
     c.drawRect(
-      Rect.fromLTWH(0, 0, _titleW, _titleH),
+      Rect.fromLTWH(0, 0, 24, _titleH),
       Paint()
         ..shader = ui.Gradient.linear(
-          const Offset(0, 0),
-          const Offset(_titleW, 0),
-          const [
-            Color(0xFF000000),
-            Color(0xFFFFFFFF),
-            Color(0xFFFFFFFF),
-            Color(0xFF000000),
-          ],
-          const [0, .063, .937, 1],
+          Offset(rightSide ? 24 : 0, 0),
+          Offset(rightSide ? 0 : 24, 0),
+          [tint, tint.withAlpha(0)],
         ),
     );
   });
-  return _TitleImgs(png, mask, period);
 }
 
 double _goertzel(Int16List x, int start, int n, double f, int sr) {
@@ -3513,8 +3508,8 @@ Future<List<double>> _writeEq(
   return env;
 }
 
-/// Perintah untuk filter sendcmd: tiap frame video, posisi kartu digeser
-/// sedikit (maks ~4 px) sebanding kekuatan beat.
+/// Perintah untuk filter sendcmd: tiap frame, jendela potong (crop) digeser
+/// sedikit (maks ~4 px) sebanding kekuatan beat -> kartu tampak bergoyang.
 Future<void> _writeShakeCmds(
   List<double> env,
   double envFps,
@@ -3522,21 +3517,21 @@ Future<void> _writeShakeCmds(
   String path,
 ) async {
   final sb = StringBuffer();
-  var lx = _gx, ly = _gy;
+  var lx = _ov, ly = _ov;
   final n = (dur * _cFps).ceil();
   for (var i = 0; i < n; i++) {
     final t = i / _cFps;
     final a = env.isEmpty
         ? 0.0
         : env[math.min(env.length - 1, (t * envFps).floor())];
-    final x = _gx + (a * 4.5 * math.sin(i * 2.3)).round();
-    final y = _gy + (a * 3.2 * math.cos(i * 1.7)).round();
+    final x = _ov + (a * 4.5 * math.sin(i * 2.3)).round();
+    final y = _ov + (a * 3.2 * math.cos(i * 1.7)).round();
     if (x == lx && y == ly) continue;
     lx = x;
     ly = y;
-    sb.writeln('${t.toStringAsFixed(4)} overlay@sh x $x, overlay@sh y $y;');
+    sb.writeln('${t.toStringAsFixed(4)} crop@sh x $x, crop@sh y $y;');
   }
-  if (sb.isEmpty) sb.writeln('0 overlay@sh x $_gx;');
+  if (sb.isEmpty) sb.writeln('0 crop@sh x $_ov;');
   await File(path).writeAsString(sb.toString());
 }
 
@@ -3552,6 +3547,12 @@ class _CardCtl extends ChangeNotifier {
   final ValueNotifier<bool> busyN = ValueNotifier<bool>(false);
   ui.Image? image;
   double cw = 0, ch = 0, k = 1;
+  bool shake = true;
+  void setShake(bool v) {
+    shake = v;
+    notifyListeners();
+  }
+
   bool _busy = false;
   bool get busy => _busy;
   set busy(bool v) {
@@ -3763,6 +3764,19 @@ class _CardForm extends StatelessWidget {
                   controller: ctl.wm,
                   decoration: _fieldDeco('Watermark (pengganti "iPhone")'),
                 ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text('Goyang kartu mengikuti beat',
+                          style: TextStyle(fontSize: 14)),
+                    ),
+                    CupertinoSwitch(
+                      value: ctl.shake,
+                      onChanged: ctl.setShake,
+                    ),
+                  ],
+                ),
                 ValueListenableBuilder<String>(
                   valueListenable: ctl.status,
                   builder: (context, v, _) => v.isEmpty
@@ -3821,41 +3835,31 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
           await _cropSquare(ctl.image!, ctl.tc.value, ctl.viewS, ctl.k, 1080);
 
       prog(.05, 'Menggambar kartu...');
-      await File('${dir.path}/bg.png').writeAsBytes(await _renderCardBg(cover));
-      await File('${dir.path}/card.png').writeAsBytes(
-          await _renderCardLayer(cover, ctl.artist.text.trim(), _cardWmMemo));
+      final baseImg = await _renderBaseImage(
+          cover, ctl.artist.text.trim(), _cardWmMemo);
+      final basePng = await baseImg.toByteData(format: ui.ImageByteFormat.png);
+      final baseRaw =
+          await baseImg.toByteData(format: ui.ImageByteFormat.rawRgba);
+      baseImg.dispose();
+      await File('${dir.path}/base.png')
+          .writeAsBytes(basePng!.buffer.asUint8List());
+      Color px(int x, int y) {
+        final raw = baseRaw!;
+        final o = (y * _baseW + x) * 4;
+        return Color.fromARGB(
+            255, raw.getUint8(o), raw.getUint8(o + 1), raw.getUint8(o + 2));
+      }
+
       final ti = await _renderTitle(title);
       await File('${dir.path}/title.png').writeAsBytes(ti.title);
-      if (ti.mask != null) {
-        await File('${dir.path}/mask.png').writeAsBytes(ti.mask!);
+      final marquee = ti.period > 0;
+      if (marquee) {
+        final yy = (_titleCy + _ov).round();
+        await File('${dir.path}/edgeL.png').writeAsBytes(
+            await _edgePng(px((_titleX + _ov + 2).round(), yy), false));
+        await File('${dir.path}/edgeR.png').writeAsBytes(await _edgePng(
+            px((_titleX + _titleW + _ov - 3).round(), yy), true));
       }
-      // isi progress: abu-abu, kedua ujung bulat; mask supaya ujung kiri ikut bulat
-      await File('${dir.path}/fill.png').writeAsBytes(
-        await _pngOf(_progW.toInt(), _progH.toInt(), (c) {
-          c.drawRRect(
-            RRect.fromRectAndRadius(
-              Rect.fromLTWH(0, 0, _progW, _progH),
-              const Radius.circular(4.5),
-            ),
-            Paint()..color = const Color(0xC8D4D4D4),
-          );
-        }),
-      );
-      await File('${dir.path}/tmask.png').writeAsBytes(
-        await _pngOf(_progW.toInt(), _progH.toInt(), (c) {
-          c.drawRect(
-            Rect.fromLTWH(0, 0, _progW, _progH),
-            Paint()..color = const Color(0xFF000000),
-          );
-          c.drawRRect(
-            RRect.fromRectAndRadius(
-              Rect.fromLTWH(0, 0, _progW, _progH),
-              const Radius.circular(4.5),
-            ),
-            Paint()..color = const Color(0xFFFFFFFF),
-          );
-        }),
-      );
 
       prog(.10, 'Membaca audio...');
       final src = await _resolveItemFile(item);
@@ -3874,67 +3878,97 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
       final env = await _writeEq(pcm, 8000, 20, '${dir.path}/eq.raw', (p) {
         prog(.16 + .24 * p, 'Menyesuaikan beat dengan lagu...');
       });
-      await _writeShakeCmds(env, 20, dur, '${dir.path}/cmds.txt');
-
-      prog(.40, 'Membuat label waktu...');
-      final n = dur.ceil();
-      for (var i = 0; i < n; i++) {
-        final left = _tpOne(_mmss(i), 17, FontWeight.w600, const Color(0xB3FFFFFF));
-        final right = _tpOne('-${_mmss(math.max(0, (dur - i).round()))}', 17,
-            FontWeight.w600, const Color(0xB3FFFFFF));
-        final png = await _pngOf(_timeW.toInt(), _timeH.toInt(), (c) {
-          left.paint(c, Offset(0, (_timeH - left.height) / 2));
-          right.paint(c, Offset(_timeW - right.width, (_timeH - right.height) / 2));
-        });
-        await File('${dir.path}/t_${i.toString().padLeft(4, '0')}.png')
-            .writeAsBytes(png);
-        if (i % 20 == 0) prog(.40 + .06 * (i / n), 'Membuat label waktu...');
+      if (ctl.shake) {
+        await _writeShakeCmds(env, 20, dur, '${dir.path}/cmds.txt');
       }
 
-      // ---- susun video
+      // Progress (kapsul abu, kedua ujung bulat) + label waktu digambar dalam
+      // satu gambar per 0,25 detik -> tidak perlu filter mask/geser yang rumit.
+      prog(.40, 'Membuat progress dan label waktu...');
+      final nStrip = (dur * 4).ceil();
+      for (var i = 0; i < nStrip; i++) {
+        final sec = i ~/ 4;
+        final left =
+            _tpOne(_mmss(sec), 17, FontWeight.w600, const Color(0xB3FFFFFF));
+        final right = _tpOne('-${_mmss(math.max(0, (dur - sec).round()))}', 17,
+            FontWeight.w600, const Color(0xB3FFFFFF));
+        final fw = _progW * (i / 4) / dur;
+        final labelTop = 26.0 + (24 - left.height) / 2;
+        final png = await _pngOf(_progW.toInt(), 50, (c) {
+          if (fw >= 1) {
+            c.drawRRect(
+              RRect.fromRectAndRadius(
+                Rect.fromLTWH(0, 0, math.min(fw, _progW), _progH),
+                Radius.circular(math.min(4.5, fw / 2)),
+              ),
+              Paint()..color = const Color(0xC8D4D4D4),
+            );
+          }
+          left.paint(c, Offset(0, labelTop));
+          right.paint(c, Offset(_progW - right.width, labelTop));
+        });
+        await File('${dir.path}/s_${i.toString().padLeft(5, '0')}.png')
+            .writeAsBytes(png);
+        if (i % 40 == 0) {
+          prog(.40 + .06 * (i / nStrip), 'Membuat progress dan label waktu...');
+        }
+      }
+
+      // ---- susun video: semua ditempel langsung di atas video yuv420p
       final d = dur.toStringAsFixed(3);
-      final pw = _progW.toInt();
-      final ph = _progH.toInt();
-      final marquee = ti.mask != null;
-      var next = 6;
-      final maskIdx = marquee ? next++ : -1;
-      final cardIdx = next++;
-      final tmIdx = next++;
-      final fg = <String>[
-        // progress: isi abu-abu bergeser, ujung kiri-kanan dibulatkan lewat mask
-        'color=c=black@0.0:s=${pw}x$ph:r=$_cFps,format=rgba[trk]',
-        '[4:v]format=rgba[fill]',
-        "[trk][fill]overlay=x='-$pw+$pw*t/$d':y=0:format=auto,format=rgba,split[ba][bb]",
-        '[ba]alphaextract[bal]',
-        '[$tmIdx:v]format=gray[tmk]',
-        '[bal][tmk]blend=all_mode=multiply[bam]',
-        '[bb][bam]alphamerge[bar]',
-        if (marquee) ...[
-          'color=c=black@0.0:s=${_titleW.toInt()}x${_titleH.toInt()}:r=$_cFps,format=rgba[tc]',
-          '[5:v]format=rgba[tt]',
-          "[tc][tt]overlay=x='-mod(max(t-$_marqueeHold,0)*$_marqueeSpeed,${ti.period})':y=0:format=auto,format=rgba,split[ta][tb]",
-          '[ta]alphaextract[al]',
-          '[$maskIdx:v]format=gray[mk]',
-          '[al][mk]blend=all_mode=multiply[am]',
-          '[tb][am]alphamerge[tf]',
-        ] else
-          '[5:v]format=rgba[tf]',
-        // grup kartu (transparan) = kartu + semua bagian bergerak
-        'color=c=black@0.0:s=${_gw}x$_gh:r=$_cFps,format=rgba[g0]',
-        '[g0][$cardIdx:v]overlay=0:0:format=auto[g1]',
-        '[g1][bar]overlay=${_rx(_progX)}:${_ry(_progY)}:format=auto[g2]',
-        '[g2][tf]overlay=${_rx(_titleX)}:${_ry(_titleY)}:format=auto[g3]',
-        '[g3][3:v]overlay=${_rx(_progX)}:${_ry(_timeY)}:format=auto[g4]',
-        '[g4][2:v]overlay=${_rx(_eqX)}:${_ry(_eqY)}:format=auto[grp]',
-        // latar diam; grup kartu digeser lewat sendcmd (goyang mengikuti beat)
-        '[0:v]format=yuv420p,sendcmd=f=${dir.path}/cmds.txt[bg]',
-        '[bg][grp]overlay@sh=x=$_gx:y=$_gy:format=auto[v4]',
-      ].join(';');
+      final sx = (_progX + _ov).round(), sy = (_progY + _ov).round();
+      final tx = (_titleX + _ov).round(), ty = (_titleY + _ov).round();
+      final ex = (_eqX + _ov).round(), ey = (_eqY + _ov).round();
+      final tw = _titleW.toInt(), th = _titleH.toInt();
+      String graph(bool shake) => <String>[
+            '[0:v]format=yuv420p[b0]',
+            if (marquee)
+              "[4:v]format=rgba,crop=w=$tw:h=$th:x='mod(max(t-$_marqueeHold,0)*$_marqueeSpeed,${ti.period})':y=0[tf]"
+            else
+              '[4:v]format=rgba[tf]',
+            '[b0][3:v]overlay=$sx:$sy:format=auto[v1]',
+            '[v1][tf]overlay=$tx:$ty:format=auto[v2]',
+            if (marquee) ...[
+              '[v2][5:v]overlay=$tx:$ty:format=auto[v3a]',
+              '[v3a][6:v]overlay=${tx + tw - 24}:$ty:format=auto[v3]',
+            ] else
+              '[v2]copy[v3]',
+            '[v3][2:v]overlay=$ex:$ey:format=auto[v4]',
+            if (shake)
+              '[v4]sendcmd=f=${dir.path}/cmds.txt,crop@sh=w=$_cW:h=$_cH:x=$_ov:y=$_ov[v]'
+            else
+              '[v4]crop=w=$_cW:h=$_cH:x=$_ov:y=$_ov[v]',
+          ].join(';');
 
       final out = '${dir.path}/card.mp4';
+      final progFile = File('${dir.path}/ff.txt');
+      List<String> ffArgs(bool shake) => [
+            '-y',
+            '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/base.png',
+            '-i', src.path,
+            '-f', 'rawvideo', '-pixel_format', 'rgba',
+            '-video_size', '${_eqW}x$_eqH', '-framerate', '20',
+            '-i', '${dir.path}/eq.raw',
+            '-framerate', '4', '-start_number', '0',
+            '-i', '${dir.path}/s_%05d.png',
+            '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/title.png',
+            if (marquee) ...[
+              '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/edgeL.png',
+              '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/edgeR.png',
+            ],
+            '-progress', progFile.path, '-nostats',
+            '-filter_complex', graph(shake),
+            '-map', '[v]', '-map', '1:a:0',
+            '-t', d,
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '27',
+            '-g', '48', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '192k',
+            '-movflags', '+faststart',
+            out,
+          ];
+
       prog(.47, 'Membuat video...');
       // kemajuan encode dibaca dari file -progress milik FFmpeg
-      final progFile = File('${dir.path}/ff.txt');
       final re = RegExp(r'out_time_us=(\d+)');
       poll = Timer.periodic(const Duration(milliseconds: 700), (_) {
         try {
@@ -3946,31 +3980,14 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
           prog(.47 + .51 * f, 'Membuat video... ${(f * 100).round()}%');
         } catch (_) {}
       });
-      await _runFfmpeg([
-        '-y',
-        '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/bg.png',
-        '-i', src.path,
-        '-f', 'rawvideo', '-pixel_format', 'rgba',
-        '-video_size', '${_eqW}x$_eqH', '-framerate', '20',
-        '-i', '${dir.path}/eq.raw',
-        '-framerate', '1', '-start_number', '0', '-i', '${dir.path}/t_%04d.png',
-        '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/fill.png',
-        '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/title.png',
-        if (marquee) ...[
-          '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/mask.png',
-        ],
-        '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/card.png',
-        '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/tmask.png',
-        '-progress', progFile.path, '-nostats',
-        '-filter_complex', fg,
-        '-map', '[v4]', '-map', '1:a:0',
-        '-t', d,
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '27',
-        '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac', '-b:a', '192k',
-        '-movflags', '+faststart',
-        out,
-      ]);
+      try {
+        await _runFfmpeg(ffArgs(ctl.shake));
+      } catch (e) {
+        if (!ctl.shake) rethrow;
+        // goyang gagal di perangkat ini -> ulangi tanpa goyang
+        prog(.47, 'Goyang gagal, mengulang tanpa goyang...');
+        await _runFfmpeg(ffArgs(false));
+      }
       poll.cancel();
       final of = File(out);
       if (!await of.exists() || await of.length() == 0) {
