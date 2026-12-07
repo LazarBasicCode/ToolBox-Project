@@ -3211,7 +3211,12 @@ void _drawArrows(Canvas c, double cx, double cy, bool left) {
 
 /// Gambar dasar 736x1296: latar (gambar di-zoom + blur) + kartu kaca + semua
 /// bagian yang diam. Hanya bagian dinamis yang ditempel FFmpeg di atasnya.
-Future<ui.Image> _renderBaseImage(ui.Image cover, String artist, String wm) {
+Future<ui.Image> _renderBaseImage(
+  ui.Image cover,
+  String artist,
+  String wm,
+  TextPainter? staticTitle,
+) {
   final rec = ui.PictureRecorder();
   final c = Canvas(
     rec,
@@ -3297,6 +3302,14 @@ Future<ui.Image> _renderBaseImage(ui.Image cover, String artist, String wm) {
       tp.paint(c, Offset(_coverX, _artistCy - tp.height / 2));
     }
 
+    // judul yang muat dalam jendela digambar langsung (tidak bergerak)
+    if (staticTitle != null) {
+      staticTitle.paint(
+        c,
+        Offset(_titleX, _titleY + (_titleH - staticTitle.height) / 2),
+      );
+    }
+
     // 5) trek progress (isinya jalan lewat FFmpeg)
     c.drawRRect(
       RRect.fromRectAndRadius(
@@ -3359,15 +3372,10 @@ Future<ui.Image> _renderBaseImage(ui.Image cover, String artist, String wm) {
   return rec.endRecording().toImage(_baseW, _baseH);
 }
 
-class _TitleImgs {
-  _TitleImgs(this.title, this.period);
-  final Uint8List title;
-  final int period; // 0 = judul muat, tidak bergerak
-}
-
-Future<_TitleImgs> _renderTitle(String raw) async {
+/// Tata letak teks judul. Bila lebarnya melebihi jendela -> marquee.
+TextPainter _titleLayout(String raw) {
   final text = raw.length > 90 ? '${raw.substring(0, 90)}\u2026' : raw;
-  final tp = TextPainter(
+  return TextPainter(
     text: TextSpan(
       text: text,
       style: const TextStyle(
@@ -3379,37 +3387,37 @@ Future<_TitleImgs> _renderTitle(String raw) async {
     ),
     textDirection: TextDirection.ltr,
   )..layout();
-  final y = (_titleH - tp.height) / 2;
-  if (tp.width <= _titleW) {
-    final png = await _pngOf(_titleW.toInt(), _titleH.toInt(),
-        (c) => tp.paint(c, Offset(0, y)));
-    return _TitleImgs(png, 0);
-  }
-  // Teks dimulai setelah zona pudar kiri (lead). Dua salinan berurutan supaya
-  // gerakannya berulang mulus. Lebar dibulatkan ke kelipatan 64.
-  const lead = 26.0;
-  final period = (tp.width + 90).ceil();
-  final w = (((lead + period * 2).ceil() + 63) ~/ 64) * 64;
-  final png = await _pngOf(w, _titleH.toInt(), (c) {
-    tp.paint(c, Offset(lead, y));
-    tp.paint(c, Offset(lead + period.toDouble(), y));
-  });
-  return _TitleImgs(png, period);
 }
 
-/// Tepi pudar judul: gradasi dari warna kartu (diambil dari gambar dasar) ke
-/// transparan, ditempel di ujung kiri dan kanan jendela judul.
-Future<Uint8List> _edgePng(Color tint, bool rightSide) {
-  return _pngOf(24, _titleH.toInt(), (c) {
+/// Satu frame marquee: jendela judul 384x44 dengan tepi kiri-kanan memudar
+/// (digambar langsung di sini, bukan lewat filter FFmpeg). [t] = detik.
+Future<Uint8List> _marqueeFrame(TextPainter tp, double t) {
+  const lead = 26.0; // teks mulai setelah zona pudar kiri
+  final period = tp.width + 90;
+  final off = (math.max(t - _marqueeHold, 0) * _marqueeSpeed) % period;
+  final y = (_titleH - tp.height) / 2;
+  return _pngOf(_titleW.toInt(), _titleH.toInt(), (c) {
+    const win = Rect.fromLTWH(0, 0, _titleW, _titleH);
+    c.saveLayer(win, Paint());
+    tp.paint(c, Offset(lead - off, y));
+    tp.paint(c, Offset(lead - off + period, y));
     c.drawRect(
-      Rect.fromLTWH(0, 0, 24, _titleH),
+      win,
       Paint()
+        ..blendMode = BlendMode.dstIn
         ..shader = ui.Gradient.linear(
-          Offset(rightSide ? 24 : 0, 0),
-          Offset(rightSide ? 0 : 24, 0),
-          [tint, tint.withAlpha(0)],
+          const Offset(0, 0),
+          const Offset(_titleW, 0),
+          const [
+            Color(0x00000000),
+            Color(0xFF000000),
+            Color(0xFF000000),
+            Color(0x00000000),
+          ],
+          const [0, .063, .937, 1],
         ),
     );
+    c.restore();
   });
 }
 
@@ -3835,31 +3843,14 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
           await _cropSquare(ctl.image!, ctl.tc.value, ctl.viewS, ctl.k, 1080);
 
       prog(.05, 'Menggambar kartu...');
+      final tpTitle = _titleLayout(title);
+      final marquee = tpTitle.width > _titleW;
       final baseImg = await _renderBaseImage(
-          cover, ctl.artist.text.trim(), _cardWmMemo);
+          cover, ctl.artist.text.trim(), _cardWmMemo, marquee ? null : tpTitle);
       final basePng = await baseImg.toByteData(format: ui.ImageByteFormat.png);
-      final baseRaw =
-          await baseImg.toByteData(format: ui.ImageByteFormat.rawRgba);
       baseImg.dispose();
       await File('${dir.path}/base.png')
           .writeAsBytes(basePng!.buffer.asUint8List());
-      Color px(int x, int y) {
-        final raw = baseRaw!;
-        final o = (y * _baseW + x) * 4;
-        return Color.fromARGB(
-            255, raw.getUint8(o), raw.getUint8(o + 1), raw.getUint8(o + 2));
-      }
-
-      final ti = await _renderTitle(title);
-      await File('${dir.path}/title.png').writeAsBytes(ti.title);
-      final marquee = ti.period > 0;
-      if (marquee) {
-        final yy = (_titleCy + _ov).round();
-        await File('${dir.path}/edgeL.png').writeAsBytes(
-            await _edgePng(px((_titleX + _ov + 2).round(), yy), false));
-        await File('${dir.path}/edgeR.png').writeAsBytes(await _edgePng(
-            px((_titleX + _titleW + _ov - 3).round(), yy), true));
-      }
 
       prog(.10, 'Membaca audio...');
       final src = await _resolveItemFile(item);
@@ -3882,9 +3873,19 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
         await _writeShakeCmds(env, 20, dur, '${dir.path}/cmds.txt');
       }
 
+      if (marquee) {
+        prog(.40, 'Membuat judul bergerak...');
+        final nm = (dur * 20).ceil();
+        for (var i = 0; i < nm; i++) {
+          await File('${dir.path}/m_${i.toString().padLeft(5, '0')}.png')
+              .writeAsBytes(await _marqueeFrame(tpTitle, i / 20));
+          if (i % 60 == 0) prog(.40 + .03 * (i / nm), 'Membuat judul bergerak...');
+        }
+      }
+
       // Progress (kapsul abu, kedua ujung bulat) + label waktu digambar dalam
       // satu gambar per 0,25 detik -> tidak perlu filter mask/geser yang rumit.
-      prog(.40, 'Membuat progress dan label waktu...');
+      prog(.43, 'Membuat progress dan label waktu...');
       final nStrip = (dur * 4).ceil();
       for (var i = 0; i < nStrip; i++) {
         final sec = i ~/ 4;
@@ -3910,7 +3911,7 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
         await File('${dir.path}/s_${i.toString().padLeft(5, '0')}.png')
             .writeAsBytes(png);
         if (i % 40 == 0) {
-          prog(.40 + .06 * (i / nStrip), 'Membuat progress dan label waktu...');
+          prog(.43 + .03 * (i / nStrip), 'Membuat progress dan label waktu...');
         }
       }
 
@@ -3919,20 +3920,13 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
       final sx = (_progX + _ov).round(), sy = (_progY + _ov).round();
       final tx = (_titleX + _ov).round(), ty = (_titleY + _ov).round();
       final ex = (_eqX + _ov).round(), ey = (_eqY + _ov).round();
-      final tw = _titleW.toInt(), th = _titleH.toInt();
       String graph(bool shake) => <String>[
             '[0:v]format=yuv420p[b0]',
-            if (marquee)
-              "[4:v]format=rgba,crop=w=$tw:h=$th:x='mod(max(t-$_marqueeHold,0)*$_marqueeSpeed,${ti.period})':y=0[tf]"
-            else
-              '[4:v]format=rgba[tf]',
             '[b0][3:v]overlay=$sx:$sy:format=auto[v1]',
-            '[v1][tf]overlay=$tx:$ty:format=auto[v2]',
-            if (marquee) ...[
-              '[v2][5:v]overlay=$tx:$ty:format=auto[v3a]',
-              '[v3a][6:v]overlay=${tx + tw - 24}:$ty:format=auto[v3]',
-            ] else
-              '[v2]copy[v3]',
+            if (marquee)
+              '[v1][4:v]overlay=$tx:$ty:format=auto[v3]'
+            else
+              '[v1]copy[v3]',
             '[v3][2:v]overlay=$ex:$ey:format=auto[v4]',
             if (shake)
               '[v4]sendcmd=f=${dir.path}/cmds.txt,crop@sh=w=$_cW:h=$_cH:x=$_ov:y=$_ov[v]'
@@ -3951,10 +3945,9 @@ Future<void> openCardMaker(BuildContext host, LibItem item) {
             '-i', '${dir.path}/eq.raw',
             '-framerate', '4', '-start_number', '0',
             '-i', '${dir.path}/s_%05d.png',
-            '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/title.png',
             if (marquee) ...[
-              '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/edgeL.png',
-              '-loop', '1', '-framerate', '$_cFps', '-i', '${dir.path}/edgeR.png',
+              '-framerate', '20', '-start_number', '0',
+              '-i', '${dir.path}/m_%05d.png',
             ],
             '-progress', progFile.path, '-nostats',
             '-filter_complex', graph(shake),
