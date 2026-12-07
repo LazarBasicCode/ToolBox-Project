@@ -21,11 +21,14 @@ android {
 
     buildTypes {
         release {
+            // Build rilis sungguhan: R8 aktif dan tidak debuggable, jadi performanya sama dengan
+            // aplikasi yang dirilis (tanpa lag mode debug).
+            isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // APK rilis ditandatangani kunci debug supaya langsung bisa dipasang dari GitHub Actions.
-            // Ganti dengan signingConfig milik sendiri sebelum dipublikasikan.
+            // Ditandatangani kunci debug supaya app-release.apk dari GitHub Actions langsung
+            // bisa dipasang di HP untuk uji performa. Ganti dengan kunci sendiri sebelum dipublikasikan.
             signingConfig = signingConfigs.getByName("debug")
         }
     }

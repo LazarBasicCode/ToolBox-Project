@@ -20,11 +20,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
@@ -38,6 +40,9 @@ import kotlin.math.sin
 
 /** Bentuk pil penuh. Harus [CornerBasedShape] karena efek lensa mensyaratkannya. */
 val GlassPill: CornerBasedShape = RoundedCornerShape(percent = 50)
+
+/** Pegas bersama, dibuat sekali supaya tidak mengalokasi objek baru tiap animasi. */
+internal val PressSpring = spring<Float>(dampingRatio = .5f, stiffness = 300f)
 
 /**
  * Parameter visual kaca. Nama mengikuti shader refraksi + dispersi dan shader rim light
@@ -60,6 +65,7 @@ data class GlassStyle(
 )
 
 object GlassStyles {
+    val Default = GlassStyle()
     val Bar = GlassStyle(
         blur = 5.dp, refractionHeight = 16.dp, refractionAmount = 32.dp,
         tint = Color.White.copy(alpha = .08f),
@@ -79,20 +85,101 @@ object GlassStyles {
 }
 
 /**
+ * Menyimpan outline, brush, dan stroke permukaan kaca. Saat LazyColumn di-scroll, lapisan
+ * backdrop berubah tiap frame sehingga permukaan kaca digambar ulang tiap frame; tanpa cache
+ * ini, setiap gambar ulang membuat Outline + 3 Brush + Stroke + beberapa List baru.
+ * Isi cache hanya dihitung ulang kalau ukuran, density, atau arah layout berubah.
+ */
+internal class GlassSurfaceCache(
+    private val shape: CornerBasedShape,
+    private val style: GlassStyle,
+) {
+    private var cw = -1f
+    private var ch = -1f
+    private var cDensity = -1f
+    private var cDir: LayoutDirection? = null
+
+    private lateinit var outline: Outline
+    private lateinit var sheen: Brush
+    private lateinit var rim: Brush
+    private lateinit var rimStroke: Stroke
+    private lateinit var fallbackFill: Brush
+
+    fun draw(scope: DrawScope, fallbackBase: Boolean = false) {
+        with(scope) {
+            if (size.width != cw || size.height != ch ||
+                density != cDensity || layoutDirection != cDir
+            ) {
+                rebuild(scope)
+            }
+            if (fallbackBase) drawRect(fallbackFill)
+            drawOutline(outline, color = style.tint)
+            drawOutline(outline, brush = sheen)
+            drawOutline(outline, brush = rim, style = rimStroke)
+        }
+    }
+
+    private fun rebuild(scope: DrawScope) {
+        with(scope) {
+            cw = size.width
+            ch = size.height
+            cDensity = density
+            cDir = layoutDirection
+
+            outline = shape.createOutline(size, layoutDirection, this)
+
+            sheen = Brush.verticalGradient(
+                colors = listOf(Color.White.copy(alpha = .14f), Color.Transparent),
+                startY = 0f,
+                endY = size.height * .5f,
+            )
+
+            // Rim light berarah: terang di dua tepi sepanjang sumbu cahaya
+            // (setara |dot(normal, cahaya)|^falloff pada shader rim light).
+            val a = Math.toRadians(style.rimAngleDeg.toDouble())
+            val dir = Offset(cos(a).toFloat(), sin(a).toFloat())
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val extent = abs(dir.x) * size.width / 2f + abs(dir.y) * size.height / 2f
+            val s = style.rimStrength.coerceIn(0f, 1f)
+            val c = style.rimColor
+            rim = Brush.linearGradient(
+                0f to c.copy(alpha = s),
+                .38f to c.copy(alpha = s * .08f),
+                .62f to c.copy(alpha = s * .08f),
+                1f to c.copy(alpha = s),
+                start = center - dir * extent,
+                end = center + dir * extent,
+            )
+            rimStroke = Stroke(width = style.rimWidth.toPx())
+
+            fallbackFill = Brush.verticalGradient(
+                listOf(Color(0xE62A2B2E), Color(0xE61A1B1D))
+            )
+        }
+    }
+}
+
+/**
  * Permukaan liquid glass dengan tiga tingkat dukungan perangkat:
  *  - API 33+  : vibrancy + blur + lensa refraktif (AGSL RuntimeShader) + rim light
  *  - API 31-32: vibrancy + blur + rim light (RuntimeShader belum ada)
  *  - API 26-30: panel gelap transparan + rim light (tanpa blur)
  *
+ * Fungsi ini @Composable supaya lambda `shape`, `effects`, dan `onDrawSurface` di-memoize oleh
+ * compiler Compose (strong skipping). Lambda yang sama berarti modifier backdrop tidak dianggap
+ * berubah dan efek RenderEffect-nya tidak dibangun ulang tiap recomposition.
+ *
  * [layerBlock] dipakai untuk transformasi (mis. skala saat ditekan) tanpa ikut
  * menskalakan isi backdrop.
  */
+@Composable
 fun Modifier.liquidGlass(
     backdrop: Backdrop,
     shape: CornerBasedShape,
-    style: GlassStyle = GlassStyle(),
+    style: GlassStyle = GlassStyles.Default,
     layerBlock: GraphicsLayerScope.() -> Unit = {},
 ): Modifier {
+    val cache = remember(shape, style) { GlassSurfaceCache(shape, style) }
     val sdk = Build.VERSION.SDK_INT
     return if (sdk >= Build.VERSION_CODES.S) {
         this.drawBackdrop(
@@ -111,52 +198,13 @@ fun Modifier.liquidGlass(
                 }
             },
             layerBlock = layerBlock,
-            onDrawSurface = { drawGlassSurface(shape, style) },
+            onDrawSurface = { cache.draw(this) },
         )
     } else {
         this
             .clip(shape)
-            .drawBehind {
-                drawRect(
-                    Brush.verticalGradient(listOf(Color(0xE62A2B2E), Color(0xE61A1B1D)))
-                )
-                drawGlassSurface(shape, style)
-            }
+            .drawBehind { cache.draw(this, fallbackBase = true) }
     }
-}
-
-/** Tint, kilau atas, dan rim light berarah (setara shader rim light: |dot(normal, cahaya)|^falloff). */
-internal fun DrawScope.drawGlassSurface(shape: CornerBasedShape, style: GlassStyle) {
-    val outline = shape.createOutline(size, layoutDirection, this)
-
-    drawOutline(outline, color = style.tint)
-    drawOutline(
-        outline,
-        brush = Brush.verticalGradient(
-            colors = listOf(Color.White.copy(alpha = .14f), Color.Transparent),
-            startY = 0f,
-            endY = size.height * .5f,
-        ),
-    )
-
-    val a = Math.toRadians(style.rimAngleDeg.toDouble())
-    val dir = Offset(cos(a).toFloat(), sin(a).toFloat())
-    val center = Offset(size.width / 2f, size.height / 2f)
-    val extent = abs(dir.x) * size.width / 2f + abs(dir.y) * size.height / 2f
-    val s = style.rimStrength.coerceIn(0f, 1f)
-    val c = style.rimColor
-    drawOutline(
-        outline,
-        brush = Brush.linearGradient(
-            0f to c.copy(alpha = s),
-            .38f to c.copy(alpha = s * .08f),
-            .62f to c.copy(alpha = s * .08f),
-            1f to c.copy(alpha = s),
-            start = center - dir * extent,
-            end = center + dir * extent,
-        ),
-        style = Stroke(width = style.rimWidth.toPx()),
-    )
 }
 
 /** Tombol bulat kaca dengan efek tekan membal (skala hanya pada kaca, bukan pada backdrop). */
@@ -187,9 +235,9 @@ fun GlassIconButton(
             .pointerInput(onClick) {
                 detectTapGestures(
                     onPress = {
-                        scope.launch { press.animateTo(1f, spring(.5f, 300f)) }
+                        scope.launch { press.animateTo(1f, PressSpring) }
                         tryAwaitRelease()
-                        scope.launch { press.animateTo(0f, spring(.5f, 300f)) }
+                        scope.launch { press.animateTo(0f, PressSpring) }
                     },
                     onTap = { onClick() },
                 )
