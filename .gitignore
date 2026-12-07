@@ -1,5 +1,9 @@
-node_modules
-android/.gradle
-android/app/build
-android/build
-android/capacitor-cordova-android-plugins/build
+*.iml
+.gradle/
+.idea/
+local.properties
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
