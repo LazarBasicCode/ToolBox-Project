@@ -243,8 +243,8 @@ fun GlassBottomBar(
                         style = GlassStyles.Bubble,
                         layerBlock = {
                             val g = grow.value
-                            scaleX = 1f + .12f * g
-                            scaleY = 1f + .20f * g
+                            scaleX = 1f + .36f * g
+                            scaleY = 1f + .30f * g
                         },
                     )
             )
@@ -290,7 +290,7 @@ private fun TabItems(
     ) {
         tabs.forEachIndexed { i, tab ->
             val on = i == highlighted
-            val tint = if (bright || on) Color.White else Color.White.copy(alpha = .62f)
+            val tint = if (bright || on) Color.White else Color(0xFFB4B4B8)
             Column(
                 Modifier
                     .weight(1f)

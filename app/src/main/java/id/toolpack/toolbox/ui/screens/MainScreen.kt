@@ -126,7 +126,7 @@ fun MainScreen() {
                     playerVisible = now != null,
                     onToggleDemoPlayer = {
                         now = if (now == null) {
-                            NowPlaying("Judul Lagu Contoh", "Artis Contoh", isPlaying = true, progress = .35f)
+                            NowPlaying("Judul Lagu Contoh", "Artis Contoh", isPlaying = true, progress = .35f, explicit = true)
                         } else null
                     },
                 )
@@ -167,6 +167,7 @@ fun MainScreen() {
                         state = s,
                         onToggle = { now = now?.copy(isPlaying = !now!!.isPlaying) },
                         onNext = { now = now?.copy(progress = 0f) },
+                        onLike = { now = now?.copy(liked = !now!!.liked) },
                         onOpen = { /* Tahap 3: buka layar pemutar penuh */ },
                     )
                 }

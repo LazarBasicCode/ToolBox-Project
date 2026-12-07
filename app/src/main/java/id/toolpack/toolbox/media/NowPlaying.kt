@@ -6,4 +6,6 @@ data class NowPlaying(
     val subtitle: String,
     val isPlaying: Boolean,
     val progress: Float,
+    val explicit: Boolean = false,
+    val liked: Boolean = false,
 )

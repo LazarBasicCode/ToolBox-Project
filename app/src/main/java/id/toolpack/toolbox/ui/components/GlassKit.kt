@@ -66,17 +66,21 @@ data class GlassStyle(
 
 object GlassStyles {
     val Default = GlassStyle()
+    // Navbar: kaca abu buram, blur tebal, pantulan tepi tipis.
     val Bar = GlassStyle(
-        blur = 5.dp, refractionHeight = 16.dp, refractionAmount = 32.dp,
-        tint = Color.White.copy(alpha = .08f),
+        blur = 10.dp, refractionHeight = 16.dp, refractionAmount = 32.dp,
+        tint = Color.White.copy(alpha = .10f), rimStrength = .60f,
     )
+    // Gelembung aktif: lensa kuat dengan dispersi pelangi di tepi.
     val Bubble = GlassStyle(
-        blur = 1.dp, refractionHeight = 14.dp, refractionAmount = 26.dp,
-        depthEffect = true, tint = Color.White.copy(alpha = .16f), rimStrength = .75f,
+        blur = 0.5.dp, refractionHeight = 24.dp, refractionAmount = 44.dp,
+        depthEffect = true, tint = Color.White.copy(alpha = .10f), rimStrength = .85f,
     )
+    // Mini player: kaca gelap kebiruan, rim terang di kiri atas dan kanan bawah.
     val Mini = GlassStyle(
-        blur = 6.dp, refractionHeight = 14.dp, refractionAmount = 28.dp,
-        tint = Color(0x330E0F12),
+        blur = 10.dp, refractionHeight = 14.dp, refractionAmount = 28.dp,
+        tint = Color(0x66060B1C), rimColor = Color(0xFFCFE0FF), rimStrength = .85f,
+        rimWidth = 1.5.dp,
     )
     val Button = GlassStyle(
         blur = 2.dp, refractionHeight = 12.dp, refractionAmount = 20.dp,
