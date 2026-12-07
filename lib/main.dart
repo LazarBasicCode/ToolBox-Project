@@ -484,6 +484,17 @@ class _TpFireGlowState extends State<TpFireGlow>
   final ValueNotifier<double> _t = ValueNotifier<double>(0);
   late final Ticker _ticker;
   int _last = -1000;
+  double _offset = 0; // supaya waktu lanjut mulus setelah dijeda
+
+  void _syncPause() {
+    if (_glowPaused.value) {
+      if (_ticker.isActive) _ticker.stop();
+    } else if (!_ticker.isActive) {
+      _offset = _t.value;
+      _last = -1000;
+      _ticker.start();
+    }
+  }
 
   @override
   void initState() {
@@ -492,13 +503,15 @@ class _TpFireGlowState extends State<TpFireGlow>
       final ms = d.inMilliseconds;
       if (ms - _last < 66) return;
       _last = ms;
-      _t.value = ms / 1000.0;
+      _t.value = _offset + ms / 1000.0;
     })
       ..start();
+    _glowPaused.addListener(_syncPause);
   }
 
   @override
   void dispose() {
+    _glowPaused.removeListener(_syncPause);
     _ticker.dispose();
     _t.dispose();
     super.dispose();
@@ -1662,6 +1675,17 @@ class _TpFlameState extends State<TpFlame>
   final ValueNotifier<double> _t = ValueNotifier<double>(0);
   late final Ticker _ticker;
   int _last = -1000;
+  double _offset = 0; // supaya waktu lanjut mulus setelah dijeda
+
+  void _syncPause() {
+    if (_glowPaused.value) {
+      if (_ticker.isActive) _ticker.stop();
+    } else if (!_ticker.isActive) {
+      _offset = _t.value;
+      _last = -1000;
+      _ticker.start();
+    }
+  }
 
   @override
   void initState() {
@@ -1670,13 +1694,15 @@ class _TpFlameState extends State<TpFlame>
       final ms = d.inMilliseconds;
       if (ms - _last < 66) return;
       _last = ms;
-      _t.value = ms / 1000.0;
+      _t.value = _offset + ms / 1000.0;
     })
       ..start();
+    _glowPaused.addListener(_syncPause);
   }
 
   @override
   void dispose() {
+    _glowPaused.removeListener(_syncPause);
     _ticker.dispose();
     _t.dispose();
     super.dispose();
@@ -2440,82 +2466,285 @@ Widget tpItemMenu({
 }) {
   return Builder(
     builder: (ctx) => GestureDetector(
-      onLongPress: () {
+      onLongPressStart: (d) {
         HapticFeedback.mediumImpact();
-        _showItemMenu(ctx, item, onEdit: onEdit, onRestore: onRestore);
+        final box = ctx.findRenderObject() as RenderBox?;
+        final rect = (box != null && box.hasSize)
+            ? box.localToGlobal(Offset.zero) & box.size
+            : Rect.fromCenter(
+                center: d.globalPosition, width: 1, height: 1);
+        _showItemMenu(ctx, item,
+            anchor: rect,
+            touch: d.globalPosition,
+            onEdit: onEdit,
+            onRestore: onRestore);
       },
       child: child,
     ),
   );
 }
 
+/// Dipakai TpFireGlow: true = animasi latar dijeda (saat menu terbuka).
+final ValueNotifier<bool> _glowPaused = ValueNotifier<bool>(false);
+
+class _MenuAct {
+  const _MenuAct(this.label, this.icon, this.onTap);
+  final String label;
+  final IconData icon;
+  final VoidCallback onTap;
+}
+
+/// Menentukan posisi menu: di bawah item bila muat, kalau tidak di atas,
+/// kalau keduanya tidak muat -> di samping dan memanjang ke atas/bawah.
+class _MenuLayout extends SingleChildLayoutDelegate {
+  _MenuLayout({
+    required this.anchor,
+    required this.touch,
+    required this.safe,
+  });
+  final Rect anchor;
+  final Offset touch;
+  final EdgeInsets safe;
+
+  static const double gap = 8;
+  static const double edge = 10;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints c) {
+    final maxH = c.maxHeight - safe.top - safe.bottom - edge * 2;
+    return BoxConstraints(
+      minWidth: 0,
+      maxWidth: math.min(270, c.maxWidth - edge * 2),
+      minHeight: 0,
+      maxHeight: maxH,
+    );
+  }
+
+  @override
+  Offset getPositionForChild(Size size, Size child) {
+    final top = safe.top + edge;
+    final bottom = size.height - safe.bottom - edge;
+    final spaceBelow = bottom - (anchor.bottom + gap);
+    final spaceAbove = (anchor.top - gap) - top;
+
+    double clampX(double x) =>
+        x.clamp(edge, math.max(edge, size.width - child.width - edge)).toDouble();
+    double clampY(double y) =>
+        y.clamp(top, math.max(top, bottom - child.height)).toDouble();
+
+    // 1) muat di bawah item
+    if (child.height <= spaceBelow) {
+      return Offset(clampX(touch.dx - 24), anchor.bottom + gap);
+    }
+    // 2) muat di atas item
+    if (child.height <= spaceAbove) {
+      return Offset(clampX(touch.dx - 24), anchor.top - gap - child.height);
+    }
+    // 3) tidak muat: di samping item, memanjang ke atas (kalau item di
+    //    bagian bawah layar) atau ke bawah (kalau di bagian atas).
+    final rightRoom = size.width - edge - (anchor.right + gap);
+    final leftRoom = (anchor.left - gap) - edge;
+    double x;
+    if (rightRoom >= child.width) {
+      x = anchor.right + gap;
+    } else if (leftRoom >= child.width) {
+      x = anchor.left - gap - child.width;
+    } else {
+      // item selebar layar: nempel ke sisi tempat jari menekan
+      x = touch.dx > size.width / 2
+          ? size.width - child.width - edge
+          : edge;
+    }
+    final lowerHalf = anchor.center.dy > size.height / 2;
+    final y = lowerHalf
+        ? bottom - child.height // naik dari bawah
+        : top; // turun dari atas
+    return Offset(clampX(x), clampY(math.min(y, anchor.bottom)));
+  }
+
+  @override
+  bool shouldRelayout(_MenuLayout old) =>
+      old.anchor != anchor || old.touch != touch || old.safe != safe;
+}
+
 Future<void> _showItemMenu(
   BuildContext host,
   LibItem item, {
+  required Rect anchor,
+  required Offset touch,
   required void Function(LibItem item) onEdit,
   required void Function(LibItem item) onRestore,
 }) {
   if (_menuOpen) return Future.value();
   _menuOpen = true;
+  _glowPaused.value = true; // hentikan animasi latar selama menu terbuka
+
   final media = item.kind != 'image';
-  return GlassDialog.show<void>(
+  final nav = Navigator.of(host, rootNavigator: true);
+
+  void run(VoidCallback fn) {
+    nav.pop();
+    _after(fn);
+  }
+
+  final acts = <_MenuAct>[
+    if (media)
+      _MenuAct('Putar', Icons.play_circle_outline_rounded, () {
+        run(() {
+          if (host.mounted) _playInApp(host, item);
+        });
+      }),
+    if (media)
+      _MenuAct('Edit', Icons.tune_rounded, () => run(() => onEdit(item))),
+    if (item.kind == 'audio')
+      _MenuAct('Buat kartu', Icons.image_outlined, () {
+        run(() {
+          if (host.mounted) openCardMaker(host, item);
+        });
+      }),
+    if (media && _Bk.has(item.uri))
+      _MenuAct('Kembalikan ke asli', Icons.restore_rounded,
+          () => run(() => onRestore(item))),
+    _MenuAct('Buka di aplikasi lain', Icons.open_in_new_rounded, () {
+      run(() {
+        if (host.mounted) _openExternal(host, item);
+      });
+    }),
+  ];
+
+  final mq = MediaQuery.of(host);
+  final size = mq.size;
+  // Titik asal animasi membesar: sisi tempat jari menekan.
+  final ox = touch.dx > size.width / 2 ? 1.0 : -1.0;
+  final oy = anchor.center.dy > size.height / 2 ? 1.0 : -1.0;
+
+  return showGeneralDialog<void>(
     context: host,
+    useRootNavigator: true,
     barrierDismissible: true,
-    title: item.name,
-    message: 'Pilih tindakan',
-    actions: [
-      if (media)
-        GlassDialogAction(
-          label: 'Putar',
-          isPrimary: true,
-          onPressed: () {
-            Navigator.of(host).pop();
-            _after(() {
-              if (host.mounted) _playInApp(host, item);
-            });
-          },
+    barrierLabel: 'Tutup menu',
+    // Scrim polos: murah. TIDAK ada BackdropFilter / shader kaca di sini.
+    barrierColor: const Color(0x66000000),
+    transitionDuration: const Duration(milliseconds: 170),
+    pageBuilder: (ctx, a, b) => const SizedBox.shrink(),
+    transitionBuilder: (ctx, anim, _, __) {
+      final curved = CurvedAnimation(
+        parent: anim,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInCubic,
+      );
+      return CustomSingleChildLayout(
+        delegate: _MenuLayout(anchor: anchor, touch: touch, safe: mq.padding),
+        child: FadeTransition(
+          opacity: curved,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: .88, end: 1).animate(curved),
+            alignment: Alignment(ox, oy),
+            child: RepaintBoundary(
+              child: _ItemMenuCard(item: item, acts: acts),
+            ),
+          ),
         ),
-      if (media)
-        GlassDialogAction(
-          label: 'Edit',
-          onPressed: () {
-            Navigator.of(host).pop();
-            _after(() => onEdit(item));
-          },
-        ),
-      if (item.kind == 'audio')
-        GlassDialogAction(
-          label: 'Buat kartu',
-          onPressed: () {
-            Navigator.of(host).pop();
-            _after(() {
-              if (host.mounted) openCardMaker(host, item);
-            });
-          },
-        ),
-      if (media && _Bk.has(item.uri))
-        GlassDialogAction(
-          label: 'Kembalikan ke asli',
-          onPressed: () {
-            Navigator.of(host).pop();
-            _after(() => onRestore(item));
-          },
-        ),
-      GlassDialogAction(
-        label: 'Buka di aplikasi lain',
-        onPressed: () {
-          Navigator.of(host).pop();
-          _after(() {
-            if (host.mounted) _openExternal(host, item);
-          });
-        },
+      );
+    },
+  ).whenComplete(() {
+    _menuOpen = false;
+    _glowPaused.value = false;
+  });
+}
+
+class _ItemMenuCard extends StatelessWidget {
+  const _ItemMenuCard({required this.item, required this.acts});
+  final LibItem item;
+  final List<_MenuAct> acts;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: const Color(0xFA16171C), // hampir solid, tanpa blur
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(26),
+        side: BorderSide(color: _w(.09)),
       ),
-      GlassDialogAction(
-        label: 'Batal',
-        onPressed: () => Navigator.of(host).pop(),
+      clipBehavior: Clip.antiAlias,
+      child: IntrinsicWidth(
+        child: SingleChildScrollView(
+          physics: const ClampingScrollPhysics(),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: _w(.10),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(_kindIcon(item.kind), size: 24),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            'Download/${item.folder}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                const TextStyle(color: _muted, fontSize: 13),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(height: 6, color: const Color(0x66000000)),
+              for (var i = 0; i < acts.length; i++) ...[
+                InkWell(
+                  onTap: acts[i].onTap,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 15),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            acts[i].label,
+                            style: const TextStyle(fontSize: 17),
+                          ),
+                        ),
+                        const SizedBox(width: 16),
+                        Icon(acts[i].icon, size: 22),
+                      ],
+                    ),
+                  ),
+                ),
+                if (i != acts.length - 1)
+                  Container(height: 1, color: _w(.06)),
+              ],
+            ],
+          ),
+        ),
       ),
-    ],
-  ).whenComplete(() => _menuOpen = false);
+    );
+  }
 }
 
 Future<void> _runFfmpeg(List<String> args) async {
