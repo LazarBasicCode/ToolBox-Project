@@ -2260,7 +2260,7 @@ class _TpMenuHostState extends State<_TpMenuHost> {
               ),
             ),
           ),
-          const TpDivider(),
+          _node(const TpDivider()),
         ],
         for (final n in page.nodes) _node(n),
       ],
