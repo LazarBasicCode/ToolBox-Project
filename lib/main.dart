@@ -442,16 +442,19 @@ class ToolboxApp extends StatelessWidget {
 
 Color _skyColor(DateTime t) {
   final h = t.hour + t.minute / 60.0;
-  const keys = <double>[0, 5, 8.5, 13, 16.5, 18.5, 20.5, 24];
+  // pagi = ungu, siang = biru, sore = oranye, malam = ungu gelap
+  const keys = <double>[0, 4.5, 6, 9, 11, 15, 16.5, 18, 19.5, 24];
   const cols = <Color>[
-    Color(0xFF7B3FE4), // malam: ungu
-    Color(0xFF6A5CFF), // subuh/pagi: ungu kebiruan
-    Color(0xFF3F7DFF), // pagi menuju siang: biru
-    Color(0xFF2E9BFF), // siang: biru
+    Color(0xFF2B1055), // malam: ungu gelap
+    Color(0xFF2B1055),
+    Color(0xFF8B5CF6), // pagi: ungu
+    Color(0xFF8B5CF6),
+    Color(0xFF2F8CFF), // siang: biru
+    Color(0xFF2F8CFF),
     Color(0xFFFF8A3D), // sore: oranye
-    Color(0xFFFF6A4D), // senja
-    Color(0xFF7B3FE4), // malam: ungu
-    Color(0xFF7B3FE4),
+    Color(0xFFFF8A3D),
+    Color(0xFF2B1055), // malam: ungu gelap
+    Color(0xFF2B1055),
   ];
   for (var i = 0; i < keys.length - 1; i++) {
     if (h <= keys[i + 1]) {
@@ -462,13 +465,45 @@ Color _skyColor(DateTime t) {
   return cols.last;
 }
 
+/// Latar abu-abu gelap polos; hanya bagian atas diberi gradasi warna langit
+/// yang berubah sesuai jam.
 class TpBackdrop extends StatelessWidget {
   const TpBackdrop({super.key, required this.now});
   final DateTime now;
 
   @override
-  Widget build(BuildContext context) =>
-      const ColoredBox(color: Color(0xFF0B0C0E));
+  Widget build(BuildContext context) {
+    final sky = _skyColor(now);
+    final h = MediaQuery.of(context).size.height;
+    return RepaintBoundary(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          const ColoredBox(color: Color(0xFF0B0C0E)),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: h * .42,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    sky.withAlpha(210),
+                    sky.withAlpha(95),
+                    sky.withAlpha(0),
+                  ],
+                  stops: const [0, .45, 1],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 // ===========================================================================
@@ -2576,36 +2611,76 @@ Future<void> _saveMeta(LibItem item, MediaInfo info) async {
 
 final Map<String, Color> _tintCache = {};
 
-/// Warna rata-rata cover, digelapkan: dipakai sebagai latar pemutar penuh.
+/// Warna dominan cover (piksel berwarna lebih berpengaruh daripada yang
+/// abu-abu), digelapkan secukupnya: dipakai sebagai gradasi bawah pemutar.
 Future<Color> _tintOf(String path) async {
   final hit = _tintCache[path];
   if (hit != null) return hit;
-  var out = const Color(0xFF1B1511);
+  var out = const Color(0xFF2A1F1A);
   try {
     final bytes = await File(path).readAsBytes();
     final codec =
-        await ui.instantiateImageCodec(bytes, targetWidth: 24, targetHeight: 24);
+        await ui.instantiateImageCodec(bytes, targetWidth: 32, targetHeight: 32);
     final fr = await codec.getNextFrame();
     final bd = await fr.image.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bd != null) {
-      double r = 0, g = 0, b = 0;
+      double r = 0, g = 0, b = 0, wsum = 0;
       final n = bd.lengthInBytes ~/ 4;
       for (var i = 0; i < n; i++) {
-        r += bd.getUint8(i * 4);
-        g += bd.getUint8(i * 4 + 1);
-        b += bd.getUint8(i * 4 + 2);
+        final pr = bd.getUint8(i * 4).toDouble();
+        final pg = bd.getUint8(i * 4 + 1).toDouble();
+        final pb = bd.getUint8(i * 4 + 2).toDouble();
+        final mx = math.max(pr, math.max(pg, pb));
+        final mn = math.min(pr, math.min(pg, pb));
+        final sat = mx <= 0 ? 0.0 : (mx - mn) / mx;
+        final lum = mx / 255.0;
+        // abaikan piksel yang nyaris hitam; utamakan yang berwarna
+        final w = (.08 + sat * sat * 3) * (lum < .12 ? .15 : 1);
+        r += pr * w;
+        g += pg * w;
+        b += pb * w;
+        wsum += w;
       }
-      if (n > 0) {
+      if (wsum > 0) {
         final hsl = HSLColor.fromColor(Color.fromARGB(
-            255, (r / n).round(), (g / n).round(), (b / n).round()));
+            255, (r / wsum).round(), (g / wsum).round(), (b / wsum).round()));
         out = hsl
-            .withLightness(.13)
-            .withSaturation(math.min(hsl.saturation, .55))
+            .withLightness(_cl(hsl.lightness * .55, .17, .30))
+            .withSaturation(_cl(hsl.saturation, .12, .62))
             .toColor();
       }
     }
   } catch (_) {}
   _tintCache[path] = out;
+  return out;
+}
+
+/// Video tanpa cover: ambil satu gambar kecil dari videonya lalu hitung
+/// warnanya.
+Future<Color> _tintOfVideo(LibItem it) async {
+  final k = 'video:${it.key}';
+  final hit = _tintCache[k];
+  if (hit != null) return hit;
+  var out = const Color(0xFF2A1F1A);
+  try {
+    final src = await _resolveItemFile(it);
+    final tmp = await getTemporaryDirectory();
+    final jpg = '${tmp.path}/tint-${it.key.hashCode.abs()}.jpg';
+    await _ffmpegRun([
+      '-y',
+      '-ss',
+      '1',
+      '-i',
+      src.path,
+      '-frames:v',
+      '1',
+      '-vf',
+      'scale=64:-2',
+      jpg,
+    ]);
+    out = await _tintOf(jpg);
+  } catch (_) {}
+  _tintCache[k] = out;
   return out;
 }
 
@@ -2747,6 +2822,111 @@ class _PlayerHub extends ChangeNotifier {
   bool get ready => c != null && !loading && err.isEmpty;
   bool get isOpen => _open;
 
+  // ---- Edit langsung: efek terdengar di lagu yang sedang diputar -----------
+  EditSpec? liveSpec;
+  String _liveKey = '';
+  LibItem? _liveItem;
+  double _liveSpeed = 1.0; // kecepatan berkas yang diputar vs berkas asli
+  bool applying = false;
+  String liveErr = '';
+  Timer? _liveTimer;
+  int _liveGen = 0;
+
+  /// EditSpec milik lagu yang sedang diputar. Selama lagunya sama, pilihan
+  /// gaya, tempo, nada, bass dan volume tetap tersimpan.
+  EditSpec specFor(LibItem it) {
+    if (liveSpec == null || _liveKey != it.key) {
+      liveSpec?.removeListener(_onLiveSpec);
+      liveSpec = EditSpec()..addListener(_onLiveSpec);
+      _liveKey = it.key;
+      _liveSpeed = 1.0;
+    }
+    _liveItem = it;
+    return liveSpec!;
+  }
+
+  void _resetLive() {
+    _liveTimer?.cancel();
+    _liveGen++;
+    liveSpec?.removeListener(_onLiveSpec);
+    liveSpec = null;
+    _liveKey = '';
+    _liveItem = null;
+    _liveSpeed = 1.0;
+    applying = false;
+    liveErr = '';
+  }
+
+  void _onLiveSpec() {
+    _liveTimer?.cancel();
+    _liveTimer = Timer(const Duration(milliseconds: 450), _applyLive);
+  }
+
+  /// Render ulang lagu dengan efek terpilih lalu ganti pemutar tanpa
+  /// menghentikan lagu: posisi dan status putar dipertahankan.
+  Future<void> _applyLive() async {
+    final it = _liveItem;
+    final spec = liveSpec;
+    final cur = item;
+    if (it == null || spec == null || cur == null || cur.key != _liveKey) {
+      return;
+    }
+    if (loading) return;
+    final gen = ++_liveGen;
+    final base = _gen;
+    applying = true;
+    liveErr = '';
+    notifyListeners();
+    try {
+      final old = c;
+      final wasPlaying = old?.value.isPlaying ?? true;
+      final posMs = old?.value.position.inMilliseconds ?? 0;
+      final File f;
+      final double newSpeed;
+      if (!spec.changed) {
+        f = await _resolveItemFile(it);
+        newSpeed = 1.0;
+      } else {
+        final tmp = await getTemporaryDirectory();
+        final ext = it.kind == 'video' ? 'mp4' : 'm4a';
+        final out =
+            '${tmp.path}/live-${DateTime.now().millisecondsSinceEpoch}.$ext';
+        await _ffEdit(it, spec, out, preview: false, live: true);
+        f = File(out);
+        newSpeed = spec.speed;
+      }
+      if (gen != _liveGen || base != _gen) return;
+      final origMs = posMs * _liveSpeed;
+      final ctl = VideoPlayerController.file(f);
+      await ctl.initialize();
+      if (gen != _liveGen || base != _gen) {
+        await ctl.dispose();
+        return;
+      }
+      await ctl.setVolume(volume);
+      await ctl.setPlaybackSpeed(speed);
+      await ctl.seekTo(Duration(milliseconds: (origMs / newSpeed).round()));
+      await old?.pause();
+      old?.removeListener(_tick);
+      ctl.addListener(_tick);
+      c = ctl;
+      _liveSpeed = newSpeed;
+      _ended = false;
+      notifyListeners();
+      if (wasPlaying) await ctl.play();
+      if (old != null) {
+        Future<void>.delayed(const Duration(milliseconds: 400), old.dispose);
+      }
+    } catch (e) {
+      if (gen == _liveGen) liveErr = '$e';
+    } finally {
+      if (gen == _liveGen) {
+        applying = false;
+        notifyListeners();
+      }
+    }
+  }
+
   Future<void> _drop() async {
     final old = c;
     c = null;
@@ -2789,6 +2969,7 @@ class _PlayerHub extends ChangeNotifier {
     LibItem? item,
   }) async {
     final gen = ++_gen;
+    _resetLive();
     this.title = title;
     this.video = video;
     this.item = item;
@@ -2942,6 +3123,7 @@ class _PlayerHub extends ChangeNotifier {
   Future<void> close() async {
     collapse();
     _gen++;
+    _resetLive();
     visible = false;
     loading = false;
     err = '';
@@ -2952,6 +3134,7 @@ class _PlayerHub extends ChangeNotifier {
 
   Future<void> fail(String title, String message) async {
     _gen++;
+    _resetLive();
     await _drop();
     this.title = title;
     video = false;
@@ -3170,18 +3353,26 @@ class _PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<_PlayerPage> {
-  Color _tint = const Color(0xFF1B1511);
+  static const Color _defTint = Color(0xFF2A1F1A);
+  Color _tint = _defTint;
   String _tintFor = '';
 
-  void _loadTint(String cover) {
-    if (cover == _tintFor) return;
-    _tintFor = cover;
-    if (cover.isEmpty) {
-      _tint = const Color(0xFF1B1511);
+  /// Warna gradasi bawah mengikuti cover. Video tanpa cover memakai warna
+  /// dari satu gambar videonya.
+  void _loadTint(LibItem? it) {
+    final cover = it?.coverPath ?? '';
+    final key = cover.isNotEmpty
+        ? cover
+        : (it != null && it.kind == 'video' ? 'video:${it.key}' : '');
+    if (key == _tintFor) return;
+    _tintFor = key;
+    if (key.isEmpty) {
+      _tint = _defTint;
       return;
     }
-    _tintOf(cover).then((c) {
-      if (mounted && _tintFor == cover) setState(() => _tint = c);
+    final f = cover.isNotEmpty ? _tintOf(cover) : _tintOfVideo(it!);
+    f.then((c) {
+      if (mounted && _tintFor == key) setState(() => _tint = c);
     });
   }
 
@@ -3253,29 +3444,30 @@ class _PlayerPageState extends State<_PlayerPage> {
     return GestureDetector(
       onTap: () => f(ctx),
       child: Container(
-        width: 54,
-        height: 54,
+        width: 42,
+        height: 42,
         decoration: BoxDecoration(
           color: Colors.white.withAlpha(36),
           shape: BoxShape.circle,
         ),
-        child: Icon(icon, size: 26),
+        child: Icon(icon, size: 22),
       ),
     );
   }
 
-  Widget _ctl(IconData icon, VoidCallback? onTap, {bool active = false}) {
+  Widget _ctl(IconData icon, VoidCallback? onTap,
+      {bool active = false, double size = 24, double box = 44}) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
       child: Container(
-        width: 52,
-        height: 52,
+        width: box,
+        height: box,
         decoration: BoxDecoration(
           color: active ? Colors.white.withAlpha(40) : Colors.transparent,
           shape: BoxShape.circle,
         ),
-        child: Icon(icon, size: 30, color: active ? Colors.white : Colors.white70),
+        child: Icon(icon, size: size, color: active ? Colors.white : Colors.white70),
       ),
     );
   }
@@ -3376,256 +3568,342 @@ class _PlayerPageState extends State<_PlayerPage> {
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
     final H = mq.size.height;
+    // Jarak mengikuti proporsi layar (acuan: layar setinggi 868 dp).
+    final k = (H / 868).clamp(.85, 1.25).toDouble();
     return AnimatedBuilder(
       animation: _hub,
       builder: (context, _) {
         final it = _hub.item;
-        _loadTint(it?.coverPath ?? '');
+        _loadTint(it);
         final v = _hub.c?.value;
         final dur = (v?.duration.inMilliseconds ?? 0).toDouble();
         final pos = _cl((v?.position.inMilliseconds ?? 0).toDouble(), 0, dur);
         final playing = v?.isPlaying ?? false;
         final mediaH = H * .60;
         final canEdit = it != null && it.kind != 'image';
+        final live = _hub.liveSpec;
+        final chip = _hub.liveErr.isNotEmpty
+            ? 'Gagal menerapkan efek'
+            : _hub.applying
+                ? 'Menerapkan efek...'
+                : (live != null && live.soundChanged)
+                    ? _soundSummary(live)
+                    : '';
 
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onVerticalDragUpdate: _dragUpdate,
-          onVerticalDragEnd: _dragEnd,
-          child: Material(
-            color: _tint,
-            child: Stack(
-              children: [
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: _media(mediaH, mq.padding.top),
-                ),
-                // Peredam atas (supaya teks terbaca) dan peralihan ke warna latar
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  height: 190,
-                  child: const IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [Color(0x99000000), Color(0x00000000)],
-                        ),
-                      ),
+        SliderThemeData sl() => SliderTheme.of(context).copyWith(
+              trackHeight: 5,
+              activeTrackColor: Colors.white,
+              inactiveTrackColor: Colors.white24,
+              thumbShape: SliderComponentShape.noThumb,
+              overlayShape: SliderComponentShape.noOverlay,
+              trackShape: const RoundedRectSliderTrackShape(),
+            );
+
+        return TweenAnimationBuilder<Color?>(
+          tween: ColorTween(end: _tint),
+          duration: const Duration(milliseconds: 450),
+          builder: (context, tintAnim, _) {
+            final tint = tintAnim ?? _tint;
+            final deep = Color.lerp(tint, Colors.black, .55)!;
+            return GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onVerticalDragUpdate: _dragUpdate,
+              onVerticalDragEnd: _dragEnd,
+              child: Material(
+                color: Colors.transparent,
+                child: DecoratedBox(
+                  // Gradasi bawah: warna cover, makin ke bawah makin gelap
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [tint, tint, deep],
+                      stops: const [0, .60, 1],
                     ),
                   ),
-                ),
-                Positioned(
-                  top: mediaH - 240,
-                  left: 0,
-                  right: 0,
-                  height: 240,
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [_tint.withAlpha(0), _tint],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                // Kepala
-                Positioned(
-                  top: mq.padding.top + 18,
-                  left: 22,
-                  right: 70,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  child: Stack(
                     children: [
-                      const Text(
-                        'Sedang diputar',
-                        style: TextStyle(
-                          fontSize: 19,
-                          color: Colors.white,
-                          shadows: [Shadow(blurRadius: 8, color: Colors.black54)],
-                        ),
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: _media(mediaH, mq.padding.top),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        it?.shownArtist ?? 'Toolbox',
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 32,
-                          height: 1.05,
-                          fontWeight: FontWeight.w800,
-                          fontStyle: FontStyle.italic,
-                          shadows: [Shadow(blurRadius: 10, color: Colors.black54)],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Positioned(
-                  top: mq.padding.top + 8,
-                  right: 8,
-                  child: IconButton(
-                    iconSize: 34,
-                    onPressed: () => Navigator.of(context).maybePop(),
-                    icon: const Icon(Icons.keyboard_arrow_down_rounded),
-                  ),
-                ),
-                // Kontrol
-                Positioned(
-                  left: 22,
-                  right: 22,
-                  bottom: mq.padding.bottom + 18,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                TpMarquee(
-                                  _hub.title,
-                                  style: const TextStyle(
-                                    fontSize: 27,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  it?.shownArtist ?? '',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 19,
-                                    color: Color(0xFFC9CBD2),
-                                  ),
-                                ),
-                              ],
+                      // Peredam atas (supaya teks terbaca)
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        height: 170,
+                        child: const IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [Color(0x99000000), Color(0x00000000)],
+                              ),
                             ),
                           ),
-                          const SizedBox(width: 12),
-                          Builder(
-                            builder: (ctx) =>
-                                _round(ctx, Icons.graphic_eq_rounded, _soundMenu),
-                          ),
-                          if (canEdit) ...[
-                            const SizedBox(width: 8),
-                            Builder(
-                              builder: (ctx) =>
-                                  _round(ctx, Icons.tune_rounded, _editMenu),
+                        ),
+                      ),
+                      // Peralihan cover ke warna gradasi
+                      Positioned(
+                        top: mediaH - 250,
+                        left: 0,
+                        right: 0,
+                        height: 250,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  tint.withAlpha(0),
+                                  tint.withAlpha(170),
+                                  tint,
+                                ],
+                                stops: const [0, .6, 1],
+                              ),
                             ),
-                          ],
-                        ],
-                      ),
-                      const SizedBox(height: 22),
-                      SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          trackHeight: 8,
-                          activeTrackColor: Colors.white,
-                          inactiveTrackColor: Colors.white24,
-                          thumbShape: SliderComponentShape.noThumb,
-                          overlayShape: SliderComponentShape.noOverlay,
-                          trackShape: const RoundedRectSliderTrackShape(),
-                        ),
-                        child: Slider(
-                          value: pos,
-                          min: 0,
-                          max: dur <= 0 ? 1 : dur,
-                          onChanged: dur <= 0 ? null : (x) => _hub.seek(x.round()),
+                          ),
                         ),
                       ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      // Kepala
+                      Positioned(
+                        top: mq.padding.top + 10,
+                        left: 22,
+                        right: 70,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(_fmt(Duration(milliseconds: pos.round())),
-                                style: const TextStyle(
-                                    color: Colors.white70, fontSize: 15)),
+                            const Text(
+                              'Sedang diputar',
+                              style: TextStyle(
+                                fontSize: 14,
+                                color: Colors.white,
+                                shadows: [
+                                  Shadow(blurRadius: 8, color: Colors.black54)
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 2),
                             Text(
-                                '-${_fmt(Duration(milliseconds: (dur - pos).round()))}',
-                                style: const TextStyle(
-                                    color: Colors.white70, fontSize: 15)),
+                              it?.shownArtist ?? 'Toolbox',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 22,
+                                height: 1.1,
+                                fontWeight: FontWeight.w800,
+                                fontStyle: FontStyle.italic,
+                                shadows: [
+                                  Shadow(blurRadius: 10, color: Colors.black54)
+                                ],
+                              ),
+                            ),
                           ],
                         ),
                       ),
-                      const SizedBox(height: 10),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          _ctl(Icons.shuffle_rounded, _hub.toggleShuffle,
-                              active: _hub.shuffle),
-                          _ctl(Icons.fast_rewind_rounded, _hub.prev),
-                          GestureDetector(
-                            onTap: _hub.toggle,
-                            child: SizedBox(
-                              width: 92,
-                              height: 92,
-                              child: _hub.loading
-                                  ? const Padding(
-                                      padding: EdgeInsets.all(28),
-                                      child: CircularProgressIndicator(
-                                          strokeWidth: 3),
-                                    )
-                                  : Icon(
-                                      playing
-                                          ? Icons.pause_rounded
-                                          : Icons.play_arrow_rounded,
-                                      size: 92,
-                                    ),
-                            ),
-                          ),
-                          _ctl(Icons.fast_forward_rounded, _hub.next),
-                          _ctl(
-                            _hub.repeat == 2
-                                ? Icons.repeat_one_rounded
-                                : Icons.repeat_rounded,
-                            _hub.cycleRepeat,
-                            active: _hub.repeat != 0,
-                          ),
-                        ],
+                      Positioned(
+                        top: mq.padding.top + 2,
+                        right: 8,
+                        child: IconButton(
+                          iconSize: 30,
+                          onPressed: () => Navigator.of(context).maybePop(),
+                          icon: const Icon(Icons.keyboard_arrow_down_rounded),
+                        ),
                       ),
-                      const SizedBox(height: 14),
-                      Row(
-                        children: [
-                          const Icon(Icons.volume_mute_rounded,
-                              size: 24, color: Colors.white70),
-                          Expanded(
-                            child: SliderTheme(
-                              data: SliderTheme.of(context).copyWith(
-                                trackHeight: 8,
-                                activeTrackColor: Colors.white,
-                                inactiveTrackColor: Colors.white24,
-                                thumbShape: SliderComponentShape.noThumb,
-                                overlayShape: SliderComponentShape.noOverlay,
-                                trackShape: const RoundedRectSliderTrackShape(),
-                              ),
-                              child: Slider(
-                                value: _hub.volume,
-                                onChanged: _hub.setVolume,
+                      // Kontrol: posisinya mengikuti proporsi layar, bagian
+                      // paling bawah sengaja dikosongkan.
+                      Positioned(
+                        top: H * .596,
+                        left: 22,
+                        right: 22,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            SizedBox(
+                              height: 42,
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        TpMarquee(
+                                          _hub.title,
+                                          style: const TextStyle(
+                                            fontSize: 20,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        Text(
+                                          it?.shownArtist ?? '',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 16,
+                                            color: Color(0xFFC9CBD2),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Builder(
+                                    builder: (ctx) => _round(ctx,
+                                        Icons.graphic_eq_rounded, _soundMenu),
+                                  ),
+                                  if (canEdit) ...[
+                                    const SizedBox(width: 8),
+                                    Builder(
+                                      builder: (ctx) => _round(
+                                          ctx, Icons.tune_rounded, _editMenu),
+                                    ),
+                                  ],
+                                ],
                               ),
                             ),
-                          ),
-                          const Icon(Icons.volume_up_rounded,
-                              size: 24, color: Colors.white70),
-                        ],
+                            SizedBox(height: 47 * k),
+                            SizedBox(
+                              height: 28,
+                              child: SliderTheme(
+                                data: sl(),
+                                child: Slider(
+                                  value: pos,
+                                  min: 0,
+                                  max: dur <= 0 ? 1 : dur,
+                                  onChanged: dur <= 0
+                                      ? null
+                                      : (x) => _hub.seek(x.round()),
+                                ),
+                              ),
+                            ),
+                            SizedBox(height: 6 * k),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                              child: SizedBox(
+                                height: 24,
+                                child: Row(
+                                  children: [
+                                    Text(_fmt(Duration(milliseconds: pos.round())),
+                                        style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 13)),
+                                    Expanded(
+                                      child: Center(
+                                        child: chip.isEmpty
+                                            ? const SizedBox.shrink()
+                                            : Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 10,
+                                                        vertical: 2),
+                                                decoration: BoxDecoration(
+                                                  borderRadius:
+                                                      BorderRadius.circular(12),
+                                                  border: Border.all(
+                                                      color: Colors.white24),
+                                                ),
+                                                child: Text(
+                                                  chip,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: const TextStyle(
+                                                      color: Colors.white70,
+                                                      fontSize: 12),
+                                                ),
+                                              ),
+                                      ),
+                                    ),
+                                    Text(
+                                        '-${_fmt(Duration(milliseconds: (dur - pos).round()))}',
+                                        style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 13)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            SizedBox(height: 12 * k),
+                            SizedBox(
+                              height: 60,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  _ctl(Icons.shuffle_rounded, _hub.toggleShuffle,
+                                      active: _hub.shuffle),
+                                  _ctl(Icons.fast_rewind_rounded, _hub.prev,
+                                      size: 40, box: 52),
+                                  GestureDetector(
+                                    onTap: _hub.toggle,
+                                    child: SizedBox(
+                                      width: 60,
+                                      height: 60,
+                                      child: _hub.loading
+                                          ? const Padding(
+                                              padding: EdgeInsets.all(16),
+                                              child: CircularProgressIndicator(
+                                                  strokeWidth: 3),
+                                            )
+                                          : Icon(
+                                              playing
+                                                  ? Icons.pause_rounded
+                                                  : Icons.play_arrow_rounded,
+                                              size: 60,
+                                            ),
+                                    ),
+                                  ),
+                                  _ctl(Icons.fast_forward_rounded, _hub.next,
+                                      size: 40, box: 52),
+                                  _ctl(
+                                    _hub.repeat == 2
+                                        ? Icons.repeat_one_rounded
+                                        : Icons.repeat_rounded,
+                                    _hub.cycleRepeat,
+                                    active: _hub.repeat != 0,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            SizedBox(height: 21 * k),
+                            SizedBox(
+                              height: 28,
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.volume_mute_rounded,
+                                      size: 22, color: Colors.white70),
+                                  Expanded(
+                                    child: SliderTheme(
+                                      data: sl(),
+                                      child: Slider(
+                                        value: _hub.volume,
+                                        onChanged: _hub.setVolume,
+                                      ),
+                                    ),
+                                  ),
+                                  const Icon(Icons.volume_up_rounded,
+                                      size: 22, color: Colors.white70),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ],
                   ),
                 ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );
@@ -3968,19 +4246,25 @@ Map<String, TpPage> _editPages(
   BuildContext host,
   LibItem item,
   EditSpec e,
-  void Function(LibItem old, LibItem neu) onReplaced,
-) {
+  void Function(LibItem old, LibItem neu) onReplaced, {
+  bool live = false,
+}) {
   final spec = e;
   final isVideo = item.kind == 'video';
   return {
         'edit': TpPage('Edit', [
-          TpItem(
-            title: 'Pratinjau',
-            sub: 'Dengar / lihat hasil edit (12 detik)',
-            icon: Icons.play_circle_outline_rounded,
-            close: true,
-            onTap: () => _previewEdit(item, spec),
-          ),
+          if (live)
+            const TpNote(
+                'Pilihan langsung diterapkan ke lagu yang sedang diputar. '
+                'Tunggu sebentar setelah memilih.')
+          else
+            TpItem(
+              title: 'Pratinjau',
+              sub: 'Dengar / lihat hasil edit (12 detik)',
+              icon: Icons.play_circle_outline_rounded,
+              close: true,
+              onTap: () => _previewEdit(item, spec),
+            ),
           const TpDivider(),
           if (isVideo)
             TpItem(
@@ -4106,13 +4390,15 @@ Future<void> openEditMenu(
   Rect anchor, {
   required void Function(LibItem old, LibItem neu) onReplaced,
 }) {
-  final spec = EditSpec();
+  // Dari pemutar: memakai EditSpec milik pemutar, jadi tiap perubahan
+  // langsung terdengar dan pilihan tidak hilang saat menu dibuka lagi.
+  final spec = _hub.specFor(item);
   return showTpMenu(
     host,
     anchor: anchor,
     listenable: spec,
     pages: () {
-      final p = _editPages(host, item, spec, onReplaced);
+      final p = _editPages(host, item, spec, onReplaced, live: true);
       return {...p, 'root': p['edit']!};
     },
   );
@@ -4241,11 +4527,13 @@ Future<void> _ffEdit(
   EditSpec e,
   String out, {
   required bool preview,
+  bool live = false,
 }) async {
   final src = await _resolveItemFile(item);
   final af = e.audioFilter();
   final look = e.lookFilter();
   final speed = e.speed;
+  final fast = preview || live; // video kecil & cepat dirender
   final lim = preview ? <String>['-t', '12'] : <String>[];
 
   if (item.kind == 'audio') {
@@ -4268,7 +4556,7 @@ Future<void> _ffEdit(
   final vf = <String>[
     if (look != null) look,
     if ((speed - 1).abs() > .0005) 'setpts=PTS/${speed.toStringAsFixed(4)}',
-    if (preview) 'scale=-2:480',
+    if (fast) 'scale=-2:480',
   ];
   final vArgs = vf.isNotEmpty
       ? [
@@ -4277,7 +4565,7 @@ Future<void> _ffEdit(
           '-preset',
           'ultrafast',
           '-crf',
-          preview ? '30' : '24',
+          fast ? '30' : '24',
           '-pix_fmt',
           'yuv420p',
         ]
