@@ -17,15 +17,22 @@ APK hanya untuk HP 64-bit (arm64).
 ## Hasil unduhan
 Download/Toolpack/TikTok/Video
 Download/Toolpack/TikTok/Musik
-Download/Toolpack/TikTok/Cover-Musik
+Download/Toolpack/TikTok/Custom-Musik
 
 ## Tool
 Beranda menampilkan 5 tool favorit (TikTok, YouTube, Instagram, Threads, Telegram).
 Semua tool ada di halaman Cari (daftar `_tools` di main.dart; `_pinned` menentukan yang tampil di Beranda).
 
-## Kartu (Cover + Musik)
+## Custom + Musik
+Pilih video atau gambar dari galeri, digabung dengan suara dari link. Video selesai = suara ikut berhenti.
+Video lebih panjang dari suara = tidak dibuat (muncul peringatan). Gambar: durasi mengikuti suara.
+
+## Kartu (tahan item audio di Pustaka > Buat kartu)
 Digambar sekali (cover, judul, artis) lalu FFmpeg menganimasikan bar waktu, angka waktu, dan beat
 berdasarkan timestamp video. Tidak merekam layar, jadi tidak glitch saat layar bergeser.
+
+## Menu tahan-item (Pustaka)
+Putar, Edit (warna video, suara), Buat kartu, Kembalikan ke asli, Putar di aplikasi lain. Edit menimpa file; aslinya dicadangkan.
 
 ## Menu samping (tanpa pop-up)
 Tidak ada lagi dialog kaca layar penuh. Semua menu muncul DI SAMPING item yang diketuk / ditahan
