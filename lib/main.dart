@@ -1488,7 +1488,7 @@ class _TpFlameState extends State<TpFlame>
 
 class _FlamePainter extends CustomPainter {
   _FlamePainter(this.c) : super(repaint: c);
-  final ValueListenable<double> c;
+  final ValueNotifier<double> c;
 
   static const double _tau = math.pi * 2;
 
