@@ -42,8 +42,25 @@ jobs:
             }
           }
           EOT
+      # Cache Gradle supaya tidak selalu mengunduh ulang dari Maven (hindari error 429)
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('pubspec.lock', 'pubspec.yaml') }}
+          restore-keys: gradle-${{ runner.os }}-
       - run: flutter pub get
-      - run: flutter build apk --release --target-platform android-arm64
+      - name: Build APK (ulangi bila unduhan Gradle ditolak / 429)
+        run: |
+          for i in 1 2 3 4 5; do
+            if flutter build apk --release --target-platform android-arm64; then
+              exit 0
+            fi
+            echo "Build gagal (percobaan $i). Menunggu sebelum mengulang..."
+            sleep $((i * 45))
+          done
+          exit 1
       - name: Ukuran APK dan file terbesar
         run: |
           ls -lh build/app/outputs/flutter-apk/app-release.apk
