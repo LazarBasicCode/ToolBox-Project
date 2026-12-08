@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:liquid_glass_easy/liquid_glass_easy.dart' as lge;
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
@@ -261,14 +262,37 @@ List<String> _atempo(double f) {
   return out;
 }
 
+const _kartuBgs = <_Opt>[
+  _Opt('Cover blur', 'Latar dari cover yang dikaburkan'),
+  _Opt('Warna cover', 'Gradasi dari warna dominan cover'),
+  _Opt('Hitam', 'Polos, fokus ke cover'),
+];
+
+const _kartuShapes = <_Opt>[
+  _Opt('Kotak', 'Cover persegi, sudut membulat'),
+  _Opt('Bulat', 'Cover berbentuk lingkaran'),
+];
+
 class EditSpec extends ChangeNotifier {
   int style = 0;
   double tempo = 1.0;
   double semis = 0;
   int look = 0;
+  double bass = 0; // dB, -10..+15
+  double volume = 1.0; // 0..2 (0%..200%)
+
+  // Kartu (video kartu bergaya pemutar iPhone)
+  int kBg = 0;
+  int kShape = 0;
+  bool kBeat = true;
+  bool kTime = true;
 
   bool get soundChanged =>
-      style != 0 || (tempo - 1).abs() > .001 || semis.abs() > .001;
+      style != 0 ||
+      (tempo - 1).abs() > .001 ||
+      semis.abs() > .001 ||
+      bass.abs() > .05 ||
+      (volume - 1).abs() > .005;
   bool get lookChanged => look != 0;
   bool get changed => soundChanged || lookChanged;
 
@@ -277,11 +301,28 @@ class EditSpec extends ChangeNotifier {
   double get pitch =>
       _styles[style].pitch * math.pow(2, semis / 12).toDouble();
 
-  void update({int? style, double? tempo, double? semis, int? look}) {
+  void update({
+    int? style,
+    double? tempo,
+    double? semis,
+    int? look,
+    double? bass,
+    double? volume,
+    int? kBg,
+    int? kShape,
+    bool? kBeat,
+    bool? kTime,
+  }) {
     if (style != null) this.style = style;
     if (tempo != null) this.tempo = tempo;
     if (semis != null) this.semis = semis;
     if (look != null) this.look = look;
+    if (bass != null) this.bass = bass;
+    if (volume != null) this.volume = volume;
+    if (kBg != null) this.kBg = kBg;
+    if (kShape != null) this.kShape = kShape;
+    if (kBeat != null) this.kBeat = kBeat;
+    if (kTime != null) this.kTime = kTime;
     notifyListeners();
   }
 
@@ -291,15 +332,29 @@ class EditSpec extends ChangeNotifier {
     notifyListeners();
   }
 
+  void resetMix() {
+    bass = 0;
+    volume = 1.0;
+    notifyListeners();
+  }
+
   void resetAll() {
     style = 0;
     tempo = 1.0;
     semis = 0;
     look = 0;
+    bass = 0;
+    volume = 1.0;
+    kBg = 0;
+    kShape = 0;
+    kBeat = true;
+    kTime = true;
     notifyListeners();
   }
 
-  /// Rantai filter audio: nada & kecepatan (asetrate + atempo), lalu efek gaya.
+  /// Rantai filter audio: nada & kecepatan (asetrate + atempo), efek gaya,
+  /// lalu bass dan volume. Limiter dipasang bila suara diperkeras supaya
+  /// tidak pecah (clipping).
   String? audioFilter() {
     final st = _styles[style];
     final parts = <String>[];
@@ -314,6 +369,11 @@ class EditSpec extends ChangeNotifier {
       parts.addAll(_atempo(sp / pt));
     }
     parts.addAll(st.fx);
+    if (bass.abs() > .05) parts.add('bass=g=${bass.toStringAsFixed(1)}');
+    if ((volume - 1).abs() > .005) {
+      parts.add('volume=${volume.toStringAsFixed(2)}');
+    }
+    if (bass > .05 || volume > 1.005) parts.add('alimiter=limit=0.95:level=0');
     return parts.isEmpty ? null : parts.join(',');
   }
 
@@ -453,6 +513,7 @@ class _ShellState extends State<Shell> {
   final List<LibItem> _items = [];
   LibItem? _toast;
   int _toastSeq = 0;
+  final _toastBox = GlobalKey();
   Timer? _clock;
   Widget _bg = TpBackdrop(now: DateTime.now());
   final _homeKey = GlobalKey<_HomePageState>();
@@ -513,7 +574,7 @@ class _ShellState extends State<Shell> {
     });
   }
 
-  void _open(LibItem it) => openItemSheet(context, it);
+  void _open(LibItem it, Rect anchor) => openItemSheet(context, it, anchor);
 
   /// Membaca isi folder Download/Toolpack (termasuk unduhan versi lama).
   Future<void> _scan() async {
@@ -600,18 +661,32 @@ class _ShellState extends State<Shell> {
               right: 14,
               child: _toast == null
                   ? const SizedBox.shrink()
-                  : TpToast(
-                      key: ValueKey(_toastSeq),
-                      item: _toast!,
-                      onTap: () {
-                        final it = _toast!;
-                        setState(() => _toast = null);
-                        _open(it);
-                      },
-                      onDone: () {
-                        if (mounted) setState(() => _toast = null);
-                      },
+                  : Container(
+                      key: _toastBox,
+                      child: TpToast(
+                        key: ValueKey(_toastSeq),
+                        item: _toast!,
+                        onTap: () {
+                          final it = _toast!;
+                          final ctx = _toastBox.currentContext;
+                          final r = ctx != null
+                              ? _rectOf(ctx)
+                              : Rect.fromLTWH(14, top + 10, 300, 70);
+                          setState(() => _toast = null);
+                          _open(it, r);
+                        },
+                        onDone: () {
+                          if (mounted) setState(() => _toast = null);
+                        },
+                      ),
                     ),
+            ),
+            // Pemutar mini: kecil, melayang di atas navbar, tidak menutupi layar.
+            Positioned(
+              left: 14,
+              right: 14,
+              bottom: MediaQuery.paddingOf(context).bottom + 100,
+              child: const TpMiniPlayer(),
             ),
           ],
         ),
@@ -880,10 +955,12 @@ class TpPressable extends StatefulWidget {
     super.key,
     required this.child,
     this.onTap,
+    this.onLongPress,
     this.scale = .96,
   });
   final Widget child;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
   final double scale;
 
   @override
@@ -905,6 +982,7 @@ class _TpPressableState extends State<TpPressable> {
       onTapUp: (_) => _set(false),
       onTapCancel: () => _set(false),
       onTap: widget.onTap,
+      onLongPress: widget.onLongPress,
       child: AnimatedScale(
         scale: _down ? widget.scale : 1,
         duration: Duration(milliseconds: _down ? 120 : 520),
@@ -1736,7 +1814,987 @@ class _RgbLinePainter extends CustomPainter {
 }
 
 // ===========================================================================
-// Pustaka: pilih cara memutar (GlassDialog) + pemutar
+// Menu samping (popover) + pemutar mini
+//
+// Pengganti GlassDialog (pop-up kaca layar penuh yang berat). Menu muncul DI
+// SAMPING item yang ditekan / ditahan, ukurannya hanya sebesar isinya, dan
+// tampilannya memakai LiquidGlassLite dari paket liquid_glass_easy (tanpa
+// shader, tanpa capture layar: hanya satu blur kecil), jadi tetap ringan.
+//
+// Aturan posisi:
+//   Horizontal : utamakan di KANAN item. Kalau kanan tidak muat, di KIRI.
+//                Kalau dua-duanya tidak muat (item selebar layar), tepat di
+//                bawah / atas item.
+//   Vertikal   : utamakan memanjang ke BAWAH (sisi atas menu sejajar atas item).
+//                Kalau bawah tidak muat, memanjang ke ATAS. Kalau dua-duanya
+//                tidak muat, pilih sisi yang lebih lega.
+// ===========================================================================
+
+/// Permukaan kaca untuk menu dan pemutar mini (liquid_glass_easy, mode lite).
+class _TpGlassBox extends StatelessWidget {
+  const _TpGlassBox({required this.child, this.radius = 26, this.blur = 6});
+  final Widget child;
+  final double radius;
+  final double blur;
+
+  @override
+  Widget build(BuildContext context) {
+    final br = BorderRadius.circular(radius);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: br,
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x59000000),
+            blurRadius: 30,
+            offset: Offset(0, 12),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: br,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: lge.LiquidGlassLite(
+                shape: lge.LiquidGlassShape(cornerRadius: radius),
+                specular: const lge.LiquidGlassLight.specular(thickness: 6),
+                glow: const lge.LiquidGlassLight.glow(intensity: .7),
+                blur: blur,
+                color: const Color(0xB3101114),
+                child: const SizedBox.expand(),
+              ),
+            ),
+            child,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+Rect _rectOf(BuildContext c) {
+  final b = c.findRenderObject();
+  if (b is! RenderBox || !b.hasSize) return Rect.zero;
+  return b.localToGlobal(Offset.zero) & b.size;
+}
+
+// ---- isi menu ---------------------------------------------------------------
+
+abstract class TpNode {
+  const TpNode();
+}
+
+/// Satu baris menu. goto = buka halaman lain di menu yang sama.
+class TpItem extends TpNode {
+  const TpItem({
+    required this.title,
+    this.sub,
+    this.icon,
+    this.checked = false,
+    this.onTap,
+    this.goto,
+    this.close = false,
+  });
+  final String title;
+  final String? sub;
+  final IconData? icon;
+  final bool checked;
+  final VoidCallback? onTap;
+  final String? goto;
+  final bool close; // tutup menu setelah diketuk
+}
+
+class TpHeader extends TpNode {
+  const TpHeader(this.title, {this.sub, this.icon});
+  final String title;
+  final String? sub;
+  final IconData? icon;
+}
+
+class TpNote extends TpNode {
+  const TpNote(this.text);
+  final String text;
+}
+
+class TpDivider extends TpNode {
+  const TpDivider();
+}
+
+/// Slider liquid glass di dalam menu. value dinormalkan 0..1.
+class TpSlide extends TpNode {
+  const TpSlide({
+    required this.label,
+    required this.valueText,
+    required this.value,
+    required this.onChanged,
+  });
+  final String label;
+  final String valueText;
+  final double value;
+  final ValueChanged<double> onChanged;
+}
+
+class TpPage {
+  const TpPage(this.title, this.nodes);
+  final String title;
+  final List<TpNode> nodes;
+}
+
+typedef TpPages = Map<String, TpPage> Function();
+
+final ValueNotifier<int> _idleTick = ValueNotifier<int>(0);
+
+/// Membuka menu di samping [anchor] (rect item dalam koordinat layar).
+Future<void> showTpMenu(
+  BuildContext context, {
+  required Rect anchor,
+  required TpPages pages,
+  Listenable? listenable,
+  double width = 272,
+}) {
+  HapticFeedback.selectionClick();
+  return Navigator.of(context, rootNavigator: true).push<void>(
+    _TpMenuRoute(
+      anchor: anchor,
+      pages: pages,
+      listenable: listenable ?? _idleTick,
+      width: width,
+    ),
+  );
+}
+
+class _TpMenuRoute extends PopupRoute<void> {
+  _TpMenuRoute({
+    required this.anchor,
+    required this.pages,
+    required this.listenable,
+    required this.width,
+  });
+  final Rect anchor;
+  final TpPages pages;
+  final Listenable listenable;
+  final double width;
+
+  @override
+  Color? get barrierColor => const Color(0x1F000000);
+
+  @override
+  bool get barrierDismissible => true;
+
+  @override
+  String? get barrierLabel => 'Tutup menu';
+
+  @override
+  Duration get transitionDuration => const Duration(milliseconds: 220);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 150);
+
+  @override
+  Widget buildPage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) {
+    return _TpMenuHost(
+      anchor: anchor,
+      pages: pages,
+      listenable: listenable,
+      width: width,
+      animation: animation,
+    );
+  }
+}
+
+/// Ingatan posisi: arah ditentukan sekali (saat pertama tampil), supaya menu
+/// tidak melompat ke sisi lain ketika pindah halaman dan ukurannya berubah.
+class _Place {
+  int side = 99; // 1 kanan, -1 kiri, 0 bawah/atas item
+  bool? down; // true = memanjang ke bawah
+}
+
+class _MenuPlacer extends SingleChildLayoutDelegate {
+  _MenuPlacer(this.anchor, this.safe, this.memo);
+  final Rect anchor;
+  final EdgeInsets safe;
+  final _Place memo;
+
+  static const double _m = 12; // jarak minimum dari tepi layar
+  static const double _gap = 10; // jarak menu dari item
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints c) => BoxConstraints(
+        maxWidth: math.max(0, c.maxWidth - 2 * _m),
+        maxHeight: math.max(120, c.maxHeight - safe.top - safe.bottom - 2 * _m),
+      );
+
+  @override
+  Offset getPositionForChild(Size size, Size child) {
+    final w = child.width;
+    final h = child.height;
+    final top = safe.top + _m;
+    final bottom = size.height - safe.bottom - _m;
+
+    if (memo.side == 99) {
+      if (anchor.right + _gap + w <= size.width - _m) {
+        memo.side = 1;
+      } else if (anchor.left - _gap - w >= _m) {
+        memo.side = -1;
+      } else {
+        memo.side = 0;
+      }
+    }
+    final side = memo.side;
+
+    if (memo.down == null) {
+      final fromTop = side == 0 ? anchor.bottom + _gap : anchor.top;
+      final fromBottom = side == 0 ? anchor.top - _gap : anchor.bottom;
+      if (fromTop + h <= bottom) {
+        memo.down = true;
+      } else if (fromBottom - h >= top) {
+        memo.down = false;
+      } else {
+        memo.down = (bottom - fromTop) >= (fromBottom - top);
+      }
+    }
+    final down = memo.down ?? true;
+
+    final x = side == 1
+        ? anchor.right + _gap
+        : (side == -1 ? anchor.left - _gap - w : anchor.center.dx - w / 2);
+    final y = side == 0
+        ? (down ? anchor.bottom + _gap : anchor.top - _gap - h)
+        : (down ? anchor.top : anchor.bottom - h);
+
+    return Offset(
+      _cl(x, _m, math.max(_m, size.width - _m - w)),
+      _cl(y, top, math.max(top, bottom - h)),
+    );
+  }
+
+  @override
+  bool shouldRelayout(_MenuPlacer old) =>
+      old.anchor != anchor || old.safe != safe;
+}
+
+class _TpMenuHost extends StatefulWidget {
+  const _TpMenuHost({
+    required this.anchor,
+    required this.pages,
+    required this.listenable,
+    required this.width,
+    required this.animation,
+  });
+  final Rect anchor;
+  final TpPages pages;
+  final Listenable listenable;
+  final double width;
+  final Animation<double> animation;
+
+  @override
+  State<_TpMenuHost> createState() => _TpMenuHostState();
+}
+
+class _TpMenuHostState extends State<_TpMenuHost> {
+  final _stack = <String>['root'];
+  final _memo = _Place();
+  int _dir = 1;
+
+  void _go(String id) => setState(() {
+        _dir = 1;
+        _stack.add(id);
+      });
+
+  void _back() {
+    if (_stack.length > 1) {
+      setState(() {
+        _dir = -1;
+        _stack.removeLast();
+      });
+    }
+  }
+
+  void _tap(TpItem it) {
+    HapticFeedback.selectionClick();
+    if (it.goto != null) {
+      _go(it.goto!);
+      return;
+    }
+    it.onTap?.call();
+    if (it.close && mounted) Navigator.of(context).pop();
+  }
+
+  Widget _node(TpNode n) {
+    if (n is TpItem) return _TpRow(item: n, onTap: () => _tap(n));
+    if (n is TpHeader) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
+        child: Row(
+          children: [
+            if (n.icon != null)
+              Container(
+                width: 38,
+                height: 38,
+                margin: const EdgeInsets.only(right: 12),
+                decoration: BoxDecoration(
+                  color: _w(.12),
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                child: Icon(n.icon, size: 20),
+              ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    n.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                      height: 1.25,
+                    ),
+                  ),
+                  if (n.sub != null)
+                    Text(
+                      n.sub!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: _muted, fontSize: 12),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    if (n is TpNote) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+        child: Text(
+          n.text,
+          style: const TextStyle(color: _muted, fontSize: 12.5, height: 1.3),
+        ),
+      );
+    }
+    if (n is TpDivider) {
+      return Container(
+        height: 1,
+        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        color: _w(.10),
+      );
+    }
+    if (n is TpSlide) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    n.label,
+                    style: const TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                Text(
+                  n.valueText,
+                  style: const TextStyle(color: _muted, fontSize: 14),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Center(
+              child: lge.LiquidGlassSlider(
+                value: _cl(n.value, 0, 1),
+                onChanged: n.onChanged,
+                width: widget.width - 44,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    return const SizedBox.shrink();
+  }
+
+  Widget _panel(double maxH) {
+    final pages = widget.pages();
+    final id = _stack.last;
+    final page = pages[id] ?? pages['root'] ?? const TpPage('', []);
+    final sub = _stack.length > 1;
+
+    final column = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (sub) ...[
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _back,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 4, 16, 4),
+              child: Row(
+                children: [
+                  const Icon(Icons.chevron_left_rounded, size: 28),
+                  const SizedBox(width: 2),
+                  Expanded(
+                    child: Text(
+                      page.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const TpDivider(),
+        ],
+        for (final n in page.nodes) _node(n),
+      ],
+    );
+
+    return RepaintBoundary(
+      child: SizedBox(
+        width: widget.width,
+        child: _TpGlassBox(
+          child: AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxH),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: TweenAnimationBuilder<double>(
+                  key: ValueKey(id),
+                  tween: Tween<double>(begin: 0, end: 1),
+                  duration: const Duration(milliseconds: 200),
+                  curve: Curves.easeOutCubic,
+                  builder: (context, v, child) => Opacity(
+                    opacity: _cl(v, 0, 1),
+                    child: Transform.translate(
+                      offset: Offset(14 * _dir * (1 - v), 0),
+                      child: child,
+                    ),
+                  ),
+                  child: column,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Alignment _origin() {
+    final x = _memo.side == 1 ? -1.0 : (_memo.side == -1 ? 1.0 : 0.0);
+    final y = (_memo.down ?? true) ? -1.0 : 1.0;
+    return Alignment(x, y);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final safe = MediaQuery.paddingOf(context);
+    final maxH = size.height - safe.top - safe.bottom - 24;
+
+    return PopScope(
+      canPop: _stack.length == 1,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _back();
+      },
+      child: CustomSingleChildLayout(
+        delegate: _MenuPlacer(widget.anchor, safe, _memo),
+        child: AnimatedBuilder(
+          animation: widget.animation,
+          builder: (context, child) {
+            final t = Curves.easeOutCubic.transform(
+              _cl(widget.animation.value, 0, 1),
+            );
+            return Opacity(
+              opacity: t,
+              child: Transform.scale(
+                scale: .9 + .1 * t,
+                alignment: _origin(),
+                child: child,
+              ),
+            );
+          },
+          child: AnimatedBuilder(
+            animation: widget.listenable,
+            builder: (context, _) => _panel(maxH),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TpRow extends StatefulWidget {
+  const _TpRow({required this.item, required this.onTap});
+  final TpItem item;
+  final VoidCallback onTap;
+
+  @override
+  State<_TpRow> createState() => _TpRowState();
+}
+
+class _TpRowState extends State<_TpRow> {
+  bool _down = false;
+
+  void _set(bool v) {
+    if (_down != v) setState(() => _down = v);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final it = widget.item;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (_) => _set(true),
+      onTapUp: (_) => _set(false),
+      onTapCancel: () => _set(false),
+      onTap: widget.onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 90),
+        margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        decoration: BoxDecoration(
+          color: _down ? _w(.12) : Colors.transparent,
+          borderRadius: BorderRadius.circular(18),
+        ),
+        child: Row(
+          children: [
+            if (it.icon != null) ...[
+              Icon(it.icon, size: 22),
+              const SizedBox(width: 12),
+            ],
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    it.title,
+                    style: const TextStyle(
+                      fontSize: 16.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (it.sub != null)
+                    Text(
+                      it.sub!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: _muted, fontSize: 12.5),
+                    ),
+                ],
+              ),
+            ),
+            if (it.checked)
+              const Icon(Icons.check_rounded, size: 22)
+            else if (it.goto != null)
+              const Icon(Icons.chevron_right_rounded, size: 22, color: _muted),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Ketuk ATAU tahan item: buka menu di sampingnya. Untuk item selebar layar
+/// (tidak ada ruang di samping), menu dipasang di samping posisi jari.
+class TpItemTap extends StatefulWidget {
+  const TpItemTap({super.key, required this.child, required this.onMenu});
+  final Widget child;
+  final void Function(Rect anchor) onMenu;
+
+  @override
+  State<TpItemTap> createState() => _TpItemTapState();
+}
+
+class _TpItemTapState extends State<TpItemTap> {
+  Offset _pos = Offset.zero;
+
+  Rect _anchor() {
+    final r = _rectOf(context);
+    final sw = MediaQuery.sizeOf(context).width;
+    if (r.width > sw - 300) {
+      return Rect.fromLTWH(_pos.dx - 6, r.top, 12, r.height);
+    }
+    return r;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      onPointerDown: (e) => _pos = e.position,
+      child: TpPressable(
+        onTap: () => widget.onMenu(_anchor()),
+        onLongPress: () {
+          HapticFeedback.mediumImpact();
+          widget.onMenu(_anchor());
+        },
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+// ===========================================================================
+// Pemutar mini: tidak menutupi layar, melayang di atas navbar
+// ===========================================================================
+
+class _PlayerHub extends ChangeNotifier {
+  VideoPlayerController? c;
+  String title = '';
+  bool video = false;
+  bool visible = false;
+  bool loading = false;
+  String msg = '';
+  String err = '';
+  double volume = 1;
+  int session = 0;
+  int _gen = 0;
+
+  bool get ready => c != null && !loading && err.isEmpty;
+
+  Future<void> _drop() async {
+    final old = c;
+    c = null;
+    old?.removeListener(notifyListeners);
+    await old?.dispose();
+  }
+
+  Future<void> play({
+    required String title,
+    required bool video,
+    required Future<File> Function(void Function(String)) source,
+  }) async {
+    final gen = ++_gen;
+    this.title = title;
+    this.video = video;
+    visible = true;
+    loading = true;
+    msg = 'Menyiapkan...';
+    err = '';
+    session++;
+    notifyListeners();
+    await _drop();
+    try {
+      final f = await source((m) {
+        if (gen == _gen) {
+          msg = m;
+          notifyListeners();
+        }
+      });
+      if (gen != _gen) return;
+      final ctl = VideoPlayerController.file(f);
+      await ctl.initialize();
+      if (gen != _gen) {
+        await ctl.dispose();
+        return;
+      }
+      await ctl.setVolume(volume);
+      ctl.addListener(notifyListeners);
+      c = ctl;
+      loading = false;
+      notifyListeners();
+      await ctl.play();
+    } catch (e) {
+      if (gen != _gen) return;
+      loading = false;
+      err = '$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> toggle() async {
+    final x = c;
+    if (x == null || !ready) return;
+    if (x.value.isPlaying) {
+      await x.pause();
+    } else {
+      if (x.value.position >= x.value.duration) {
+        await x.seekTo(Duration.zero);
+      }
+      await x.play();
+    }
+  }
+
+  void seek(int ms) {
+    c?.seekTo(Duration(milliseconds: ms));
+  }
+
+  void setVolume(double v) {
+    volume = _cl(v, 0, 1);
+    c?.setVolume(volume);
+    notifyListeners();
+  }
+
+  Future<void> close() async {
+    _gen++;
+    visible = false;
+    loading = false;
+    err = '';
+    notifyListeners();
+    await _drop();
+  }
+
+  Future<void> fail(String title, String message) async {
+    _gen++;
+    await _drop();
+    this.title = title;
+    video = false;
+    visible = true;
+    loading = false;
+    err = message;
+    session++;
+    notifyListeners();
+  }
+}
+
+final _PlayerHub _hub = _PlayerHub();
+
+class TpMiniPlayer extends StatelessWidget {
+  const TpMiniPlayer({super.key});
+
+  void _more(BuildContext context) {
+    showTpMenu(
+      context,
+      anchor: _rectOf(context),
+      listenable: _hub,
+      width: 256,
+      pages: () => {
+        'root': TpPage('', [
+          TpSlide(
+            label: 'Volume',
+            valueText: '${(_hub.volume * 100).round()}%',
+            value: _hub.volume,
+            onChanged: _hub.setVolume,
+          ),
+          const TpDivider(),
+          TpItem(
+            title: 'Tutup pemutar',
+            icon: Icons.close_rounded,
+            close: true,
+            onTap: _hub.close,
+          ),
+        ]),
+      },
+    );
+  }
+
+  Widget _thumb() {
+    final c = _hub.c;
+    if (_hub.video && _hub.ready && c != null) {
+      var ratio = c.value.aspectRatio;
+      if (ratio <= 0) ratio = .56;
+      const h = 84.0;
+      final w = _cl(h * ratio, 52, 130);
+      return GestureDetector(
+        onTap: _hub.toggle,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: SizedBox(
+            width: w,
+            height: h,
+            child: FittedBox(
+              fit: BoxFit.cover,
+              clipBehavior: Clip.hardEdge,
+              child: SizedBox(
+                width: c.value.size.width,
+                height: c.value.size.height,
+                child: VideoPlayer(c),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return Container(
+      width: 54,
+      height: 54,
+      decoration: BoxDecoration(
+        color: _w(.10),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Icon(
+        _hub.err.isNotEmpty
+            ? Icons.error_outline_rounded
+            : (_hub.video ? Icons.movie_rounded : Icons.music_note_rounded),
+        size: 26,
+      ),
+    );
+  }
+
+  Widget _body() {
+    final v = _hub.c?.value;
+    final dur = (v?.duration.inMilliseconds ?? 0).toDouble();
+    final pos = _cl((v?.position.inMilliseconds ?? 0).toDouble(), 0, dur);
+
+    if (_hub.err.isNotEmpty) {
+      return Text(
+        _hub.err,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(color: _muted, fontSize: 12.5),
+      );
+    }
+    if (!_hub.ready) {
+      return Row(
+        children: [
+          const SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              _hub.msg,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: _muted, fontSize: 12.5),
+            ),
+          ),
+        ],
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          height: 30,
+          child: CupertinoSlider(
+            value: pos,
+            min: 0,
+            max: dur <= 0 ? 1 : dur,
+            activeColor: Colors.white,
+            onChanged: dur <= 0 ? null : (x) => _hub.seek(x.round()),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                _fmt(Duration(milliseconds: pos.round())),
+                style: const TextStyle(color: _muted, fontSize: 11.5),
+              ),
+              Text(
+                _fmt(Duration(milliseconds: dur.round())),
+                style: const TextStyle(color: _muted, fontSize: 11.5),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _hub,
+      builder: (context, _) {
+        if (!_hub.visible) return const SizedBox.shrink();
+        final playing = _hub.c?.value.isPlaying ?? false;
+        return TweenAnimationBuilder<double>(
+          key: ValueKey(_hub.session),
+          tween: Tween<double>(begin: 0, end: 1),
+          duration: const Duration(milliseconds: 380),
+          curve: Curves.easeOutCubic,
+          builder: (context, t, child) => Opacity(
+            opacity: _cl(t, 0, 1),
+            child: Transform.translate(
+              offset: Offset(0, 26 * (1 - t)),
+              child: child,
+            ),
+          ),
+          child: RepaintBoundary(
+            child: _TpGlassBox(
+              radius: 28,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 12, 6, 10),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    _thumb(),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _hub.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          _body(),
+                        ],
+                      ),
+                    ),
+                    if (_hub.ready)
+                      IconButton(
+                        iconSize: 36,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        onPressed: _hub.toggle,
+                        icon: Icon(
+                          playing
+                              ? Icons.pause_circle_filled_rounded
+                              : Icons.play_circle_fill_rounded,
+                        ),
+                      ),
+                    Builder(
+                      builder: (ctx) => IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 40,
+                          minHeight: 44,
+                        ),
+                        onPressed: () => _more(ctx),
+                        icon: const Icon(Icons.more_vert_rounded),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+// ===========================================================================
+// Pustaka: menu di samping item (ketuk / tahan)
 // ===========================================================================
 
 Future<File> _resolveItemFile(LibItem it) async {
@@ -1750,234 +2808,53 @@ Future<File> _resolveItemFile(LibItem it) async {
   return File(p);
 }
 
-Future<void> openItemSheet(BuildContext host, LibItem item) {
-  return GlassDialog.show<void>(
-    context: host,
-    barrierDismissible: true,
-    title: item.name,
-    message: 'Putar dengan',
-    actions: [
-      GlassDialogAction(
-        label: 'Putar di Toolbox',
-        isPrimary: true,
-        onPressed: () {
-          Navigator.of(host).pop();
-          _playInApp(host, item);
-        },
-      ),
-      GlassDialogAction(
-        label: 'Pilih aplikasi lain',
-        onPressed: () {
-          Navigator.of(host).pop();
-          _openExternal(host, item);
-        },
-      ),
-      GlassDialogAction(
-        label: 'Batal',
-        onPressed: () => Navigator.of(host).pop(),
-      ),
-    ],
+Future<void> openItemSheet(BuildContext host, LibItem item, Rect anchor) {
+  return showTpMenu(
+    host,
+    anchor: anchor,
+    pages: () => {
+      'root': TpPage('', [
+        TpHeader(
+          item.name,
+          sub: 'Download/${item.folder}',
+          icon: _kindIcon(item.kind),
+        ),
+        const TpDivider(),
+        TpItem(
+          title: 'Putar di Toolbox',
+          sub: 'Pemutar mini, tidak menutupi layar',
+          icon: Icons.play_circle_outline_rounded,
+          close: true,
+          onTap: () => _playInApp(item),
+        ),
+        TpItem(
+          title: 'Putar di aplikasi lain',
+          sub: 'Pilih aplikasi di HP kamu',
+          icon: Icons.open_in_new_rounded,
+          close: true,
+          onTap: () => _openExternal(item),
+        ),
+      ]),
+    },
   );
 }
 
-Future<void> _playInApp(BuildContext host, LibItem item) {
-  return GlassDialog.show<void>(
-    context: host,
+Future<void> _playInApp(LibItem item) {
+  return _hub.play(
     title: item.name,
-    content: _MediaPlayer(
-      video: item.kind == 'video',
-      source: (_) => _resolveItemFile(item),
-    ),
-    actions: [
-      GlassDialogAction(
-        label: 'Tutup',
-        onPressed: () => Navigator.of(host).pop(),
-      ),
-    ],
+    video: item.kind == 'video',
+    source: (_) => _resolveItemFile(item),
   );
 }
 
-Future<void> _openExternal(BuildContext host, LibItem item) async {
+Future<void> _openExternal(LibItem item) async {
   try {
     await _native.invokeMethod<bool>('open', {
       'uri': item.uri,
       'mime': item.mime,
     });
   } catch (e) {
-    if (!host.mounted) return;
-    await GlassDialog.show<void>(
-      context: host,
-      title: 'Tidak bisa membuka',
-      message: '$e',
-      actions: [
-        GlassDialogAction(
-          label: 'Oke',
-          onPressed: () => Navigator.of(host).pop(),
-        ),
-      ],
-    );
-  }
-}
-
-/// Pemutar sederhana (video / audio) untuk isi dialog.
-class _MediaPlayer extends StatefulWidget {
-  const _MediaPlayer({required this.source, required this.video});
-  final Future<File> Function(void Function(String) status) source;
-  final bool video;
-
-  @override
-  State<_MediaPlayer> createState() => _MediaPlayerState();
-}
-
-class _MediaPlayerState extends State<_MediaPlayer> {
-  VideoPlayerController? _c;
-  String _msg = 'Menyiapkan...';
-  String _err = '';
-  bool _ready = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    try {
-      final f = await widget.source((m) {
-        if (mounted) setState(() => _msg = m);
-      });
-      if (!mounted) return;
-      final c = VideoPlayerController.file(f);
-      _c = c;
-      await c.initialize();
-      if (!mounted) {
-        await c.dispose();
-        return;
-      }
-      c.addListener(() {
-        if (mounted) setState(() {});
-      });
-      await c.play();
-      if (mounted) setState(() => _ready = true);
-    } catch (e) {
-      if (mounted) setState(() => _err = '$e');
-    }
-  }
-
-  @override
-  void dispose() {
-    _c?.dispose();
-    super.dispose();
-  }
-
-  Future<void> _toggle() async {
-    final c = _c;
-    if (c == null || !_ready) return;
-    if (c.value.isPlaying) {
-      await c.pause();
-    } else {
-      if (c.value.position >= c.value.duration) await c.seekTo(Duration.zero);
-      await c.play();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final v = _c?.value;
-    final dur = (v?.duration.inMilliseconds ?? 0).toDouble();
-    final pos = _cl((v?.position.inMilliseconds ?? 0).toDouble(), 0, dur);
-    final playing = v?.isPlaying ?? false;
-    var ratio = v?.aspectRatio ?? .56;
-    if (ratio <= 0) ratio = .56;
-
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (widget.video && _ready)
-            Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 300),
-                child: AspectRatio(
-                  aspectRatio: ratio,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: GestureDetector(
-                      onTap: _toggle,
-                      child: VideoPlayer(_c!),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          else
-            Container(
-              height: 110,
-              decoration: BoxDecoration(
-                color: _w(.07),
-                borderRadius: BorderRadius.circular(16),
-              ),
-              alignment: Alignment.center,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: _err.isNotEmpty
-                  ? Text(_err,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: _muted, fontSize: 13))
-                  : (_ready
-                      ? Icon(widget.video ? Icons.movie_rounded : Icons.music_note_rounded,
-                          size: 48)
-                      : Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const SizedBox(
-                              width: 22,
-                              height: 22,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                            const SizedBox(height: 10),
-                            Text(_msg,
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                    color: _muted, fontSize: 13)),
-                          ],
-                        )),
-            ),
-          const SizedBox(height: 10),
-          CupertinoSlider(
-            value: pos,
-            min: 0,
-            max: dur <= 0 ? 1 : dur,
-            activeColor: Colors.white,
-            onChanged: dur <= 0
-                ? null
-                : (x) => _c?.seekTo(Duration(milliseconds: x.round())),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(_fmt(Duration(milliseconds: pos.round())),
-                    style: const TextStyle(color: _muted, fontSize: 12.5)),
-                Text(_fmt(Duration(milliseconds: dur.round())),
-                    style: const TextStyle(color: _muted, fontSize: 12.5)),
-              ],
-            ),
-          ),
-          Center(
-            child: IconButton(
-              iconSize: 46,
-              onPressed: _ready ? _toggle : null,
-              icon: Icon(playing
-                  ? Icons.pause_circle_filled_rounded
-                  : Icons.play_circle_fill_rounded),
-            ),
-          ),
-        ],
-      ),
-    );
+    await _hub.fail('Tidak bisa membuka', '$e');
   }
 }
 
@@ -2065,7 +2942,7 @@ class HomePage extends StatefulWidget {
   });
   final List<LibItem> items;
   final void Function(LibItem item) onSaved;
-  final void Function(LibItem item) onOpen;
+  final void Function(LibItem item, Rect anchor) onOpen;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -2243,8 +3120,8 @@ class _HomePageState extends State<HomePage> {
                   separatorBuilder: (_, __) => const SizedBox(width: 12),
                   itemBuilder: (_, i) {
                     final it = widget.items[i];
-                    return TpPressable(
-                      onTap: () => widget.onOpen(it),
+                    return TpItemTap(
+                      onMenu: (r) => widget.onOpen(it, r),
                       child: Container(
                         width: 130,
                         padding: const EdgeInsets.all(14),
@@ -2587,7 +3464,7 @@ class LibraryPage extends StatelessWidget {
     required this.onRefresh,
   });
   final List<LibItem> items;
-  final void Function(LibItem item) onOpen;
+  final void Function(LibItem item, Rect anchor) onOpen;
   final Future<void> Function() onRefresh;
 
   @override
@@ -2613,7 +3490,7 @@ class LibraryPage extends StatelessWidget {
           child: Padding(
             padding: EdgeInsets.only(bottom: 12),
             child: Text(
-              'Isi folder Download/Toolpack. Ketuk untuk memilih cara memutar.',
+              'Isi folder Download/Toolpack. Ketuk atau tahan item untuk membuka menu.',
               style: TextStyle(color: _muted),
             ),
           ),
@@ -2628,8 +3505,8 @@ class LibraryPage extends StatelessWidget {
           )
         else
           for (var i = 0; i < items.length; i++)
-            TpPressable(
-              onTap: () => onOpen(items[i]),
+            TpItemTap(
+              onMenu: (r) => onOpen(items[i], r),
               child: _Card(
                 padding: EdgeInsets.zero,
                 child: ListTile(
@@ -2670,7 +3547,7 @@ class MePage extends StatelessWidget {
             child: Column(
               children: [
                 ListTile(
-                  title: Text('Toolbox v1.6 (Flutter native)'),
+                  title: Text('Toolbox v1.7 (Flutter native)'),
                   subtitle:
                       Text('Tanpa WebView, tanpa HTML. UI digambar Flutter.'),
                 ),
@@ -3292,11 +4169,38 @@ Future<double> _mediaDuration(File f) async {
   }
 }
 
+/// Warna rata-rata gambar (dikecilkan ke 8x8 lalu dirata-rata).
+Future<Color> _avgColor(ui.Image img) async {
+  const n = 8;
+  final rec = ui.PictureRecorder();
+  Canvas(rec).drawImageRect(
+    img,
+    Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
+    const Rect.fromLTWH(0, 0, 8, 8),
+    Paint()..filterQuality = FilterQuality.medium,
+  );
+  final small = await rec.endRecording().toImage(n, n);
+  final bd = await small.toByteData(format: ui.ImageByteFormat.rawRgba);
+  small.dispose();
+  if (bd == null) return const Color(0xFF2A2C33);
+  var r = 0, g = 0, b = 0;
+  for (var i = 0; i < n * n; i++) {
+    r += bd.getUint8(i * 4);
+    g += bd.getUint8(i * 4 + 1);
+    b += bd.getUint8(i * 4 + 2);
+  }
+  return Color.fromARGB(255, r ~/ (n * n), g ~/ (n * n), b ~/ (n * n));
+}
+
+/// bg: 0 cover blur, 1 gradasi warna cover, 2 hitam polos.
+/// shape: 0 kotak membulat, 1 lingkaran.
 Future<KartuAssets> _renderKartu({
   required String track,
   required String artist,
   File? cover,
   required double dur,
+  int bg = 0,
+  int shape = 0,
 }) async {
   const full = Rect.fromLTWH(0, 0, 720, 1280);
   ui.Image? art;
@@ -3308,18 +4212,37 @@ Future<KartuAssets> _renderKartu({
   final rec = ui.PictureRecorder();
   final c = Canvas(rec);
   c.drawRect(full, Paint()..color = const Color(0xFF101114));
-  if (art != null) {
-    c.saveLayer(
+  if (bg == 2) {
+    c.drawRect(full, Paint()..color = const Color(0xFF000000));
+  } else if (bg == 1 && art != null) {
+    final avg = await _avgColor(art);
+    c.drawRect(
       full,
-      Paint()..imageFilter = ui.ImageFilter.blur(sigmaX: 45, sigmaY: 45),
+      Paint()
+        ..shader = ui.Gradient.linear(
+          const Offset(0, 0),
+          const Offset(0, 1280),
+          [
+            Color.lerp(avg, const Color(0xFF000000), .22)!,
+            Color.lerp(avg, const Color(0xFF000000), .80)!,
+          ],
+        ),
     );
-    paintImage(canvas: c, rect: full.inflate(120), image: art, fit: BoxFit.cover);
-    c.restore();
+  } else {
+    if (art != null) {
+      c.saveLayer(
+        full,
+        Paint()..imageFilter = ui.ImageFilter.blur(sigmaX: 45, sigmaY: 45),
+      );
+      paintImage(
+          canvas: c, rect: full.inflate(120), image: art, fit: BoxFit.cover);
+      c.restore();
+    }
+    c.drawRect(full, Paint()..color = const Color(0x73000000));
   }
-  c.drawRect(full, Paint()..color = const Color(0x73000000));
   final coverRect = RRect.fromRectAndRadius(
     const Rect.fromLTWH(100, 190, 520, 520),
-    const Radius.circular(40),
+    Radius.circular(shape == 1 ? 260 : 40),
   );
   c.drawRRect(
     coverRect.shift(const Offset(0, 18)),
@@ -3389,172 +4312,15 @@ Future<KartuAssets> _renderKartu({
 }
 
 // ===========================================================================
-// Dialog edit suara
-// ===========================================================================
-
-/// Isi dialog "Gaya suara": daftar pilihan + centang, teks sesuai desain.
-class _StyleList extends StatelessWidget {
-  const _StyleList({required this.edit});
-  final EditSpec edit;
-
-  @override
-  Widget build(BuildContext context) {
-    return ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * .5,
-      ),
-      child: SingleChildScrollView(
-        child: AnimatedBuilder(
-          animation: edit,
-          builder: (context, _) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (var i = 0; i < _styles.length; i++)
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    edit.update(style: i);
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 11),
-                    decoration: BoxDecoration(
-                      border: Border(
-                        top: BorderSide(color: _w(.10)),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 34,
-                          child: edit.style == i
-                              ? const Icon(Icons.check_rounded, size: 22)
-                              : null,
-                        ),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                _styles[i].name,
-                                style: const TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                _styles[i].desc,
-                                style: const TextStyle(
-                                  fontSize: 13.5,
-                                  color: _muted,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Isi dialog "Tempo dan nada": dua slider.
-class _TempoBody extends StatelessWidget {
-  const _TempoBody({required this.edit});
-  final EditSpec edit;
-
-  Widget _label(String a, String b) => Padding(
-        padding: const EdgeInsets.only(top: 6, bottom: 2),
-        child: Text.rich(
-          TextSpan(
-            children: [
-              TextSpan(
-                text: '$a ',
-                style: const TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              TextSpan(text: b, style: const TextStyle(fontSize: 17)),
-            ],
-          ),
-        ),
-      );
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: edit,
-      builder: (context, _) => Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _label('Tempo', '${edit.tempo.toStringAsFixed(2)}×'),
-          SizedBox(
-            width: double.infinity,
-            child: CupertinoSlider(
-              value: edit.tempo,
-              min: 0.5,
-              max: 2.0,
-              divisions: 30,
-              activeColor: Colors.white,
-              onChanged: (v) => edit.update(tempo: v),
-            ),
-          ),
-          const SizedBox(height: 8),
-          _label('Nada', '${edit.semis.round()} semiton'),
-          SizedBox(
-            width: double.infinity,
-            child: CupertinoSlider(
-              value: edit.semis,
-              min: -12,
-              max: 12,
-              divisions: 24,
-              activeColor: Colors.white,
-              onChanged: (v) => edit.update(semis: v),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ===========================================================================
 // Kartu downloader generik (satu kartu per situs) + menu edit
 // ===========================================================================
 
-/// Judul opsi + tombol ⋮ (GlassPullDownButton). Arah menu mengikuti posisi tombol.
-class _OptionHeader extends StatefulWidget {
-  const _OptionHeader({required this.text, required this.items});
+/// Judul opsi + tombol ⋮. Menu muncul di samping tombol (kanan; kalau tidak
+/// muat, di kiri), memanjang ke bawah; kalau bawah tidak muat, ke atas.
+class _OptionHeader extends StatelessWidget {
+  const _OptionHeader({required this.text, required this.onMenu});
   final String text;
-  final List<Widget> items;
-
-  @override
-  State<_OptionHeader> createState() => _OptionHeaderState();
-}
-
-class _OptionHeaderState extends State<_OptionHeader> {
-  GlassMenuAlignment _al = GlassMenuAlignment.bottomRight;
-
-  /// Tombol di separuh bawah layar: menu mengembang ke atas; selain itu ke bawah.
-  void _measure(PointerDownEvent e) {
-    final box = context.findRenderObject() as RenderBox?;
-    if (box == null || !box.hasSize) return;
-    final y = box.localToGlobal(Offset.zero).dy + box.size.height / 2;
-    final h = MediaQuery.sizeOf(context).height;
-    final next = y > h * .45
-        ? GlassMenuAlignment.bottomRight
-        : GlassMenuAlignment.topRight;
-    if (next != _al) setState(() => _al = next);
-  }
+  final void Function(Rect anchor) onMenu;
 
   @override
   Widget build(BuildContext context) {
@@ -3564,7 +4330,7 @@ class _OptionHeaderState extends State<_OptionHeader> {
         children: [
           Expanded(
             child: Text(
-              widget.text.toUpperCase(),
+              text.toUpperCase(),
               style: const TextStyle(
                 color: _muted,
                 fontSize: 12.5,
@@ -3573,15 +4339,20 @@ class _OptionHeaderState extends State<_OptionHeader> {
               ),
             ),
           ),
-          Listener(
-            onPointerDown: _measure,
-            child: GlassPullDownButton(
-              icon: const Icon(Icons.more_vert_rounded),
-              buttonWidth: 40,
-              buttonHeight: 40,
-              menuWidth: 270,
-              menuAlignment: _al,
-              items: widget.items,
+          Builder(
+            builder: (ctx) => TpPressable(
+              scale: .9,
+              onTap: () => onMenu(_rectOf(ctx)),
+              child: Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _w(.08),
+                  border: Border.all(color: _w(.14)),
+                ),
+                child: const Icon(Icons.more_vert_rounded, size: 22),
+              ),
             ),
           ),
         ],
@@ -3797,40 +4568,59 @@ class _MediaCardState extends State<MediaCard> {
         artist: info.artist.isNotEmpty ? info.artist : info.author,
         cover: cover,
         dur: dur,
+        bg: e.kBg,
+        shape: e.kShape,
       );
       st('Membuat video kartu (FFmpeg)... biarkan aplikasi terbuka');
       final d = dur.toStringAsFixed(3);
       final last = k.last;
-      String crop(String inp, String outName) =>
+      // Urutan input: kartu, jalur, bar, [angka waktu kiri, kanan], musik.
+      final ins = <File>[k.card, k.track, k.bar];
+      var tlI = -1;
+      var trI = -1;
+      if (e.kTime) {
+        tlI = ins.length;
+        ins.add(k.tl);
+        trI = ins.length;
+        ins.add(k.tr);
+      }
+      final musicI = ins.length;
+      String crop(int inp, String outName) =>
           "[$inp:v]format=rgba,crop=140:40:"
           "x='140*floor(min(floor(t),$last)/100)':"
           "y='40*mod(min(floor(t),$last),100)'[$outName]";
       final afc = af ?? 'anull';
       final lookTail = look == null ? '' : ',$look';
-      final fc = [
+      final fcs = <String>[
         '[1:v]format=rgba[trk]',
         '[2:v]format=rgba[bar]',
         "[trk][bar]overlay=x='-w+w*min(t/$d,1)':y=0[prog]",
-        crop('3', 'tl'),
-        crop('4', 'tr'),
-        '[5:a]$afc,asplit=2[aout][avis]',
-        '[avis]showfreqs=s=592x90:mode=bar:fscale=log:ascale=sqrt:'
-            'win_size=2048:averaging=8:colors=white:rate=30,'
-            'format=rgba,colorkey=black:0.3:0.1[beat]',
+        if (e.kTime) crop(tlI, 'tl'),
+        if (e.kTime) crop(trI, 'tr'),
+        e.kBeat
+            ? '[$musicI:a]$afc,asplit=2[aout][avis]'
+            : '[$musicI:a]$afc[aout]',
+        if (e.kBeat)
+          '[avis]showfreqs=s=592x90:mode=bar:fscale=log:ascale=sqrt:'
+              'win_size=2048:averaging=8:colors=white:rate=30,'
+              'format=rgba,colorkey=black:0.3:0.1[beat]',
         '[0:v][prog]overlay=64:1030[v1]',
-        '[v1][tl]overlay=64:1056[v2]',
-        '[v2][tr]overlay=516:1056[v3]',
-        '[v3][beat]overlay=64:896,format=yuv420p$lookTail[vout]',
-      ].join(';');
+      ];
+      var cur = 'v1';
+      if (e.kTime) {
+        fcs.add('[$cur][tl]overlay=64:1056[v2]');
+        fcs.add('[v2][tr]overlay=516:1056[v3]');
+        cur = 'v3';
+      }
+      fcs.add(e.kBeat
+          ? '[$cur][beat]overlay=64:896,format=yuv420p$lookTail[vout]'
+          : '[$cur]format=yuv420p$lookTail[vout]');
+      final fc = fcs.join(';');
       Iterable<String> img(File f) =>
           ['-loop', '1', '-framerate', '30', '-i', f.path];
       await _ffmpegRun([
         '-y',
-        ...img(k.card),
-        ...img(k.track),
-        ...img(k.bar),
-        ...img(k.tl),
-        ...img(k.tr),
+        for (final f in ins) ...img(f),
         '-i',
         music.path,
         '-filter_complex',
@@ -4040,13 +4830,7 @@ class _MediaCardState extends State<MediaCard> {
     }
   }
 
-  // ------------------------------------------------------------- menu & dialog
-
-  void _later(VoidCallback fn) {
-    Future.delayed(const Duration(milliseconds: 260), () {
-      if (mounted) fn();
-    });
-  }
+  // ------------------------------------------------------------- menu samping
 
   String _tempoText() {
     final t = _edit.tempo.toStringAsFixed(1).replaceAll('.', ',');
@@ -4055,117 +4839,227 @@ class _MediaCardState extends State<MediaCard> {
     return '$t× · ${n > 0 ? '+' : ''}$n';
   }
 
-  String _soundSummary() => _edit.soundChanged
-      ? '${_styles[_edit.style].name} · ${_tempoText()}'
-      : 'Normal';
+  String _dbText(double v) => '${v > 0 ? '+' : ''}${v.round()} dB';
+
+  String _pctText(double v) => '${(v * 100).round()}%';
+
+  String _soundSummary() {
+    final e = _edit;
+    if (!e.soundChanged) return 'Normal';
+    final p = <String>[
+      if (e.style != 0) _styles[e.style].name,
+      if ((e.tempo - 1).abs() > .001 || e.semis.abs() > .001) _tempoText(),
+      if (e.bass.abs() > .05) 'Bass ${_dbText(e.bass)}',
+      if ((e.volume - 1).abs() > .005) 'Vol ${_pctText(e.volume)}',
+    ];
+    return p.join(' · ');
+  }
+
+  String _kartuSummary() =>
+      '${_kartuBgs[_edit.kBg].name} · ${_kartuShapes[_edit.kShape].name}';
 
   void _showPreview() {
     if (_info == null) return;
-    GlassDialog.show<void>(
-      context: context,
+    _hub.play(
       title: 'Pratinjau',
-      content: _MediaPlayer(
-        video: _kind != Kind.audio,
-        source: _renderPreview,
-      ),
-      actions: [
-        GlassDialogAction(
-          label: 'Tutup',
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-      ],
+      video: _kind != Kind.audio,
+      source: _renderPreview,
     );
   }
 
-  void _showStyleDialog() {
-    GlassDialog.show<void>(
-      context: context,
-      barrierDismissible: true,
-      title: 'Gaya suara',
-      content: _StyleList(edit: _edit),
-      actions: [
-        GlassDialogAction(
-          label: 'Oke',
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-      ],
+  void _openMenu(Rect anchor, {required bool showVideo, required bool card}) {
+    showTpMenu(
+      context,
+      anchor: anchor,
+      listenable: _edit,
+      pages: () => _menuPages(showVideo: showVideo, card: card),
     );
   }
 
-  void _showTempoDialog() {
-    GlassDialog.show<void>(
-      context: context,
-      barrierDismissible: true,
-      title: 'Tempo dan nada',
-      content: _TempoBody(edit: _edit),
-      actions: [
-        GlassDialogAction(label: 'Atur ulang', onPressed: _edit.resetTempo),
-        GlassDialogAction(
-          label: 'Oke',
-          isPrimary: true,
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-      ],
-    );
-  }
-
-  /// Isi menu ⋮: Pratinjau di atas, lalu menu Video dan menu Suara.
-  List<Widget> _menuItems({required bool showVideo}) {
+  /// Semua halaman menu ⋮. Dibangun ulang setiap EditSpec berubah, jadi
+  /// centang, angka slider, dan ringkasan selalu terbaru.
+  Map<String, TpPage> _menuPages({required bool showVideo, required bool card}) {
     final e = _edit;
-    return [
-      GlassMenuItem(
-        title: 'Pratinjau',
-        subtitle: 'Dengar hasil edit',
-        icon: const Icon(Icons.play_circle_outline_rounded),
-        onTap: () => _later(_showPreview),
-      ),
-      const GlassMenuDivider(),
-      if (showVideo)
-        GlassMenuItem(
-          title: 'Video',
-          subtitle: _looks[e.look].name,
-          icon: const Icon(Icons.movie_outlined),
-          onTap: () {},
-          submenu: [
-            for (var i = 0; i < _looks.length; i++)
-              GlassMenuItem(
-                title: _looks[i].name,
-                subtitle: _looks[i].desc,
-                trailing: e.look == i ? const Icon(Icons.check_rounded) : null,
-                onTap: () => e.update(look: i),
-              ),
-          ],
+    return {
+      'root': TpPage('', [
+        TpItem(
+          title: 'Pratinjau',
+          sub: 'Dengar hasil edit',
+          icon: Icons.play_circle_outline_rounded,
+          close: true,
+          onTap: _showPreview,
         ),
-      GlassMenuItem(
-        title: 'Suara',
-        subtitle: _soundSummary(),
-        icon: const Icon(Icons.graphic_eq_rounded),
-        onTap: () {},
-        submenu: [
-          GlassMenuItem(
-            title: 'Gaya suara',
-            subtitle: _styles[e.style].name,
-            icon: const Icon(Icons.auto_awesome_rounded),
-            onTap: () => _later(_showStyleDialog),
+        const TpDivider(),
+        if (card)
+          TpItem(
+            title: 'Kartu',
+            sub: _kartuSummary(),
+            icon: Icons.phone_iphone_rounded,
+            goto: 'kartu',
           ),
-          GlassMenuItem(
-            title: 'Tempo dan nada',
-            subtitle: _tempoText(),
-            icon: const Icon(Icons.speed_rounded),
-            onTap: () => _later(_showTempoDialog),
+        if (showVideo)
+          TpItem(
+            title: 'Video',
+            sub: _looks[e.look].name,
+            icon: Icons.movie_outlined,
+            goto: 'video',
           ),
-        ],
-      ),
-    ];
+        TpItem(
+          title: 'Suara',
+          sub: _soundSummary(),
+          icon: Icons.graphic_eq_rounded,
+          goto: 'sound',
+        ),
+      ]),
+      'video': TpPage('Video', [
+        for (var i = 0; i < _looks.length; i++)
+          TpItem(
+            title: _looks[i].name,
+            sub: _looks[i].desc,
+            checked: e.look == i,
+            close: true,
+            onTap: () => e.update(look: i),
+          ),
+      ]),
+      'sound': TpPage('Suara', [
+        TpItem(
+          title: 'Gaya suara',
+          sub: _styles[e.style].name,
+          icon: Icons.auto_awesome_rounded,
+          goto: 'style',
+        ),
+        TpItem(
+          title: 'Tempo dan nada',
+          sub: _tempoText(),
+          icon: Icons.speed_rounded,
+          goto: 'tempo',
+        ),
+        TpItem(
+          title: 'Bass dan volume',
+          sub: '${_dbText(e.bass)} · ${_pctText(e.volume)}',
+          icon: Icons.equalizer_rounded,
+          goto: 'mix',
+        ),
+      ]),
+      'style': TpPage('Gaya suara', [
+        for (var i = 0; i < _styles.length; i++)
+          TpItem(
+            title: _styles[i].name,
+            sub: _styles[i].desc,
+            checked: e.style == i,
+            close: true,
+            onTap: () => e.update(style: i),
+          ),
+      ]),
+      'tempo': TpPage('Tempo dan nada', [
+        TpSlide(
+          label: 'Tempo',
+          valueText: '${e.tempo.toStringAsFixed(2)}×',
+          value: (e.tempo - .5) / 1.5,
+          onChanged: (n) => e.update(
+            tempo: _cl(((.5 + 1.5 * n) / .05).round() * .05, .5, 2.0),
+          ),
+        ),
+        TpSlide(
+          label: 'Nada',
+          valueText: '${e.semis.round()} semiton',
+          value: (e.semis + 12) / 24,
+          onChanged: (n) => e.update(semis: (n * 24 - 12).roundToDouble()),
+        ),
+        const TpDivider(),
+        TpItem(
+          title: 'Atur ulang',
+          icon: Icons.restart_alt_rounded,
+          onTap: e.resetTempo,
+        ),
+      ]),
+      'mix': TpPage('Bass dan volume', [
+        TpSlide(
+          label: 'Bass',
+          valueText: _dbText(e.bass),
+          value: (e.bass + 10) / 25,
+          onChanged: (n) => e.update(bass: (n * 25 - 10).roundToDouble()),
+        ),
+        TpSlide(
+          label: 'Volume',
+          valueText: _pctText(e.volume),
+          value: e.volume / 2,
+          onChanged: (n) => e.update(
+            volume: _cl(((n * 2) / .05).round() * .05, 0, 2.0),
+          ),
+        ),
+        const TpNote('Ikut ke pratinjau dan hasil unduhan.'),
+        const TpDivider(),
+        TpItem(
+          title: 'Atur ulang',
+          icon: Icons.restart_alt_rounded,
+          onTap: e.resetMix,
+        ),
+      ]),
+      'kartu': TpPage('Kartu', [
+        TpItem(
+          title: 'Latar',
+          sub: _kartuBgs[e.kBg].name,
+          icon: Icons.blur_on_rounded,
+          goto: 'k_bg',
+        ),
+        TpItem(
+          title: 'Bentuk cover',
+          sub: _kartuShapes[e.kShape].name,
+          icon: Icons.album_rounded,
+          goto: 'k_shape',
+        ),
+        TpItem(
+          title: 'Visual beat',
+          sub: e.kBeat ? 'Tampil' : 'Disembunyikan',
+          icon: Icons.equalizer_rounded,
+          checked: e.kBeat,
+          onTap: () => e.update(kBeat: !e.kBeat),
+        ),
+        TpItem(
+          title: 'Angka waktu',
+          sub: e.kTime ? 'Tampil' : 'Disembunyikan',
+          icon: Icons.timer_outlined,
+          checked: e.kTime,
+          onTap: () => e.update(kTime: !e.kTime),
+        ),
+      ]),
+      'k_bg': TpPage('Latar kartu', [
+        for (var i = 0; i < _kartuBgs.length; i++)
+          TpItem(
+            title: _kartuBgs[i].name,
+            sub: _kartuBgs[i].desc,
+            checked: e.kBg == i,
+            close: true,
+            onTap: () => e.update(kBg: i),
+          ),
+      ]),
+      'k_shape': TpPage('Bentuk cover', [
+        for (var i = 0; i < _kartuShapes.length; i++)
+          TpItem(
+            title: _kartuShapes[i].name,
+            sub: _kartuShapes[i].desc,
+            checked: e.kShape == i,
+            close: true,
+            onTap: () => e.update(kShape: i),
+          ),
+      ]),
+    };
   }
 
-  Widget _editSummary({required bool showVideo}) {
+  Widget _editSummary({required bool showVideo, required bool card}) {
     final e = _edit;
     final parts = <String>[
       if (e.style != 0) _styles[e.style].name,
       if ((e.tempo - 1).abs() > .001) '${e.tempo.toStringAsFixed(2)}×',
       if (e.semis.abs() > .001) '${e.semis.round()} semiton',
+      if (e.bass.abs() > .05) 'Bass ${_dbText(e.bass)}',
+      if ((e.volume - 1).abs() > .005) 'Volume ${_pctText(e.volume)}',
       if (showVideo && e.look != 0) _looks[e.look].name,
+      if (card && e.kBg != 0) 'Latar ${_kartuBgs[e.kBg].name.toLowerCase()}',
+      if (card && e.kShape != 0) 'Cover ${_kartuShapes[e.kShape].name.toLowerCase()}',
+      if (card && !e.kBeat) 'Tanpa beat',
+      if (card && !e.kTime) 'Tanpa angka waktu',
     ];
     return TpReveal(
       show: parts.isNotEmpty,
@@ -4326,9 +5220,10 @@ class _MediaCardState extends State<MediaCard> {
                     children: [
                       _OptionHeader(
                         text: 'Opsi video · watermark',
-                        items: _menuItems(showVideo: true),
+                        onMenu: (r) =>
+                            _openMenu(r, showVideo: true, card: false),
                       ),
-                      _editSummary(showVideo: true),
+                      _editSummary(showVideo: true, card: false),
                       TpChoice(
                         labels: _wmLabels,
                         index: _wmIdx,
@@ -4356,9 +5251,10 @@ class _MediaCardState extends State<MediaCard> {
                     children: [
                       _OptionHeader(
                         text: 'Opsi ${_site.audioLabel.toLowerCase()}',
-                        items: _menuItems(showVideo: false),
+                        onMenu: (r) =>
+                            _openMenu(r, showVideo: false, card: false),
                       ),
-                      _editSummary(showVideo: false),
+                      _editSummary(showVideo: false, card: false),
                     ],
                   ),
                 ),
@@ -4370,9 +5266,10 @@ class _MediaCardState extends State<MediaCard> {
                     children: [
                       _OptionHeader(
                         text: 'Opsi kartu',
-                        items: _menuItems(showVideo: true),
+                        onMenu: (r) =>
+                            _openMenu(r, showVideo: true, card: true),
                       ),
-                      _editSummary(showVideo: true),
+                      _editSummary(showVideo: true, card: true),
                       const Padding(
                         padding: EdgeInsets.only(left: 6),
                         child: Text(

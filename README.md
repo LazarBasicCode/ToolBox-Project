@@ -27,11 +27,32 @@ Semua tool ada di halaman Cari (daftar `_tools` di main.dart; `_pinned` menentuk
 Digambar sekali (cover, judul, artis) lalu FFmpeg menganimasikan bar waktu, angka waktu, dan beat
 berdasarkan timestamp video. Tidak merekam layar, jadi tidak glitch saat layar bergeser.
 
+## Menu samping (tanpa pop-up)
+Tidak ada lagi dialog kaca layar penuh. Semua menu muncul DI SAMPING item yang diketuk / ditahan
+(Pustaka, kartu Lanjutkan, tombol ⋮ di tiap downloader, notifikasi unduhan):
+- Horizontal: utamakan kanan item. Kalau tidak muat, kiri. Kalau dua-duanya tidak muat
+  (item selebar layar), menu dipasang di samping posisi jari, atau tepat di bawah/atas item.
+- Vertikal: utamakan memanjang ke bawah. Kalau bawah tidak muat, ke atas.
+- Desain memakai `liquid_glass_easy` (`LiquidGlassLite` untuk panel, `LiquidGlassSlider` untuk slider).
+  Mode lite = tanpa shader dan tanpa capture layar, jadi ringan. Kode menu: `showTpMenu` di main.dart.
+
+## Pemutar mini
+Memutar audio/video di Toolbox tidak membuka dialog. Pemutar kecil melayang di atas navbar
+(`TpMiniPlayer`): play/pause, seek, volume, tutup. "Putar di aplikasi lain" memakai chooser Android.
+
+## Edit suara
+Menu ⋮ > Suara: Gaya suara, Tempo dan nada, **Bass dan volume** (bass -10..+15 dB, volume 0..200%,
+limiter otomatis saat diperkeras). Berlaku di pratinjau dan hasil unduhan.
+
+## Kartu (menu tambahan)
+Menu ⋮ > Kartu: Latar (cover blur / warna cover / hitam), Bentuk cover (kotak / bulat),
+Visual beat, Angka waktu. Dirender ke video lewat FFmpeg.
+
 ## Catatan
 - Instagram/Threads: hanya post publik, memakai tag OG / halaman embed (bisa berubah kapan saja).
 - Telegram: hanya channel publik (halaman embed t.me).
 - YouTube: paket youtube_explode_dart (mengikuti perubahan YouTube).
-- Menu, dialog, dan navbar memakai widget dari paket liquid_glass_widgets (versi dikunci 1.25.2).
+- Navbar memakai liquid_glass_widgets (versi dikunci 1.25.2). Menu dan pemutar mini memakai liquid_glass_easy ^5.2.0.
 - FFmpeg: ffmpeg_kit_flutter_new_min_gpl (x264 untuk H.264). Efek suara/video ditulis sendiri
   (lihat EditSpec di main.dart).
 - Lisensi: paket min_gpl berlisensi GPL-3.0 efektif.
