@@ -56,6 +56,8 @@ data class GlassStyle(
     val refractionHeight: Dp = 16.dp,
     val refractionAmount: Dp = 32.dp,
     val depthEffect: Boolean = false,
+    /** false = permukaan datar tanpa pembiasan tepi (bar & mini player Auvalys). */
+    val lens: Boolean = true,
     val chromaticAberration: Boolean = true,
     val tint: Color = Color.White.copy(alpha = .10f),
     val rimColor: Color = Color.White,
@@ -68,7 +70,7 @@ object GlassStyles {
     val Default = GlassStyle()
     // Navbar: kaca abu buram, blur tebal, pantulan tepi tipis.
     val Bar = GlassStyle(
-        blur = 10.dp, refractionHeight = 16.dp, refractionAmount = 32.dp,
+        blur = 12.dp, lens = false,
         tint = Color.White.copy(alpha = .10f), rimStrength = .60f,
     )
     // Gelembung aktif: lensa kuat dengan dispersi pelangi di tepi.
@@ -78,9 +80,10 @@ object GlassStyles {
     )
     // Mini player: kaca gelap kebiruan, rim terang di kiri atas dan kanan bawah.
     val Mini = GlassStyle(
-        blur = 10.dp, refractionHeight = 14.dp, refractionAmount = 28.dp,
-        tint = Color(0x66060B1C), rimColor = Color(0xFFCFE0FF), rimStrength = .85f,
-        rimWidth = 1.5.dp,
+        // Warna dari screenshot Auvalys: isi pil ~#0E0F14 di atas latar #0B0C10, tepi abu terang tipis.
+        blur = 10.dp, lens = false,
+        tint = Color.White.copy(alpha = .02f), rimColor = Color.White, rimStrength = .60f,
+        rimWidth = 1.2.dp,
     )
     val Button = GlassStyle(
         blur = 2.dp, refractionHeight = 12.dp, refractionAmount = 20.dp,
@@ -192,7 +195,7 @@ fun Modifier.liquidGlass(
             effects = {
                 vibrancy()
                 blur(style.blur.toPx())
-                if (sdk >= Build.VERSION_CODES.TIRAMISU) {
+                if (style.lens && sdk >= Build.VERSION_CODES.TIRAMISU) {
                     lens(
                         style.refractionHeight.toPx(),
                         style.refractionAmount.toPx(),

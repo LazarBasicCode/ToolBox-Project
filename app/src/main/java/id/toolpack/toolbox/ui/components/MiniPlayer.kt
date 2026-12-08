@@ -66,21 +66,20 @@ fun MiniPlayer(
             .clip(shape)
             .clickable(interactionSource = null, indication = null, onClick = onOpen)
             .drawBehind {
-                // Garis progres tipis di dasar, dibuat tanpa alokasi objek (Offset/Color = value class).
-                val inset = 30.dp.toPx()
-                val y = size.height - 2.5.dp.toPx()
+                // Progres Auvalys: garis putih di TEPI ATAS pil, mulai dari sisi kiri (inset 18dp),
+                // panjang sebanding progres; tanpa jalur latar di bawahnya.
+                val inset = 18.dp.toPx()
+                val y = 1.5.dp.toPx()
                 val full = size.width - inset * 2
-                drawLine(
-                    color = Color.White.copy(alpha = .12f),
-                    start = Offset(inset, y), end = Offset(inset + full, y),
-                    strokeWidth = 1.5.dp.toPx(), cap = StrokeCap.Round,
-                )
-                drawLine(
-                    color = Color.White.copy(alpha = .7f),
-                    start = Offset(inset, y),
-                    end = Offset(inset + full * state.progress.coerceIn(0f, 1f), y),
-                    strokeWidth = 1.5.dp.toPx(), cap = StrokeCap.Round,
-                )
+                val p = state.progress.coerceIn(0f, 1f)
+                if (p > 0f) {
+                    drawLine(
+                        color = Color.White.copy(alpha = .92f),
+                        start = Offset(inset, y),
+                        end = Offset(inset + full * p, y),
+                        strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round,
+                    )
+                }
             }
             .padding(start = 10.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

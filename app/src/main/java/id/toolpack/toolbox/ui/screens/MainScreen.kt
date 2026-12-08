@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -19,11 +20,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.LibraryMusic
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -54,17 +50,15 @@ import id.toolpack.toolbox.ui.components.GlassBottomBar
 import id.toolpack.toolbox.ui.components.MiniHeight
 import id.toolpack.toolbox.ui.components.MiniPlayer
 import id.toolpack.toolbox.ui.components.NavTab
-import id.toolpack.toolbox.ui.theme.FireGlow
-import id.toolpack.toolbox.ui.theme.SkyBackdrop
-import id.toolpack.toolbox.ui.theme.WallpaperBottom
-import id.toolpack.toolbox.ui.theme.rememberSkyColor
+import id.toolpack.toolbox.ui.components.NavIcons
+import id.toolpack.toolbox.ui.theme.AuvalysBg
 import kotlin.math.roundToInt
 
 private val Tabs = listOf(
-    NavTab("Beranda", Icons.Rounded.Home),
-    NavTab("Cari", Icons.Rounded.Search),
-    NavTab("Pustaka", Icons.Rounded.LibraryMusic),
-    NavTab("Kamu", Icons.Rounded.Person),
+    NavTab("Beranda", NavIcons.Home, NavIcons.HomeFilled),
+    NavTab("Cari", NavIcons.Search),
+    NavTab("Pustaka", NavIcons.Library),
+    NavTab("Kamu", NavIcons.User),
 )
 
 private val SideMargin = 14.dp
@@ -72,10 +66,9 @@ private val Gap = 10.dp
 
 @Composable
 fun MainScreen() {
-    val sky = rememberSkyColor()
-    // Semua yang ada di bawah kaca (langit + halaman) direkam ke sini, lalu dibiaskan oleh kaca.
+    // Semua yang ada di bawah kaca (latar + halaman) direkam ke sini, lalu dibiaskan oleh kaca.
     val backdrop = rememberLayerBackdrop {
-        drawRect(WallpaperBottom)
+        drawRect(AuvalysBg)
         drawContent()
     }
 
@@ -118,8 +111,8 @@ fun MainScreen() {
                 .layerBackdrop(backdrop)
                 .nestedScroll(scrollConnection)
         ) {
-            SkyBackdrop(sky)
-            FireGlow(sky)
+            // Latar polos Auvalys (#0B0C10). SkyBackdrop/FireGlow tidak dipakai lagi di sini.
+            Box(Modifier.fillMaxSize().background(AuvalysBg))
             PageHost(active = tab == 0) {
                 HomeScreen(
                     state = listStates[0],

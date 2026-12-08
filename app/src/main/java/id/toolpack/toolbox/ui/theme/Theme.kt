@@ -12,7 +12,9 @@ import androidx.compose.ui.graphics.Color
 val Muted = Color(0xFF9A9CA5)
 val CardColor = Color(0xE60E0F12)
 val SurfaceDark = Color(0xFF0E0F12)
-val WallpaperBottom = Color(0xFF1F1E1C)
+/** Latar Auvalys: polos #0B0C10 (diambil dari piksel screenshot aplikasi, tanpa langit/gradien). */
+val AuvalysBg = Color(0xFF0B0C10)
+val WallpaperBottom = AuvalysBg
 
 /** Putih dengan opasitas [o] (0..1), setara helper `_w()` di kode Flutter. */
 fun white(o: Float): Color = Color.White.copy(alpha = o.coerceIn(0f, 1f))
