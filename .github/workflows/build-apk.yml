@@ -30,8 +30,17 @@ jobs:
         with:
           gradle-version: 8.14.3
 
+      # Maven Central kadang membalas 429 ke runner CI; ulangi sampai 3 kali.
       - name: Build debug + release APK
-        run: gradle :app:assembleDebug :app:assembleRelease --stacktrace --no-daemon
+        run: |
+          for i in 1 2 3; do
+            if gradle :app:assembleDebug :app:assembleRelease --stacktrace --no-daemon; then
+              exit 0
+            fi
+            echo "Percobaan $i gagal. Menunggu sebelum mengulang..."
+            sleep 45
+          done
+          exit 1
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
