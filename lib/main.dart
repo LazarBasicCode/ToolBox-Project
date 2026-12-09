@@ -14,6 +14,7 @@ import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
+import 'package:just_audio/just_audio.dart' as ja;
 import 'package:liquid_glass_easy/liquid_glass_easy.dart' as lge;
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:path_provider/path_provider.dart';
@@ -300,6 +301,12 @@ class EditSpec extends ChangeNotifier {
       (volume - 1).abs() > .005;
   bool get lookChanged => look != 0;
   bool get changed => soundChanged || lookChanged;
+
+  /// Gaya yang butuh efek gema/putar (tidak bisa real-time): dirender di
+  /// belakang layar. Tempo, nada, bass, volume dan Lo-fi langsung real-time.
+  static const Set<int> _fxRender = {2, 5, 6};
+  bool get needsFx => _fxRender.contains(style);
+  String? fxFilter() => needsFx ? _styles[style].fx.join(',') : null;
 
   /// Kecepatan total (gaya x tempo). Video dipercepat/diperlambat sama persis.
   double get speed => _styles[style].speed * tempo;
@@ -2797,8 +2804,269 @@ class _TpMarqueeState extends State<TpMarquee>
 // Hub pemutar (satu pemutar untuk seluruh aplikasi)
 // ===========================================================================
 
+// ===========================================================================
+// Mesin pemutar: audio memakai just_audio (efek real-time lewat mesin audio
+// Android), video tetap memakai video_player.
+// ===========================================================================
+
+abstract class _Eng extends ChangeNotifier {
+  VideoPlayerValue get value;
+  Future<void> play();
+  Future<void> pause();
+  Future<void> seekTo(Duration d);
+  Future<void> setVolume(double v);
+  Future<void> setPlaybackSpeed(double v);
+  Future<void> shutdown();
+}
+
+class _VideoEng extends _Eng {
+  _VideoEng(this.ctl) {
+    ctl.addListener(notifyListeners);
+  }
+  final VideoPlayerController ctl;
+
+  @override
+  VideoPlayerValue get value => ctl.value;
+  @override
+  Future<void> play() => ctl.play();
+  @override
+  Future<void> pause() => ctl.pause();
+  @override
+  Future<void> seekTo(Duration d) => ctl.seekTo(d);
+  @override
+  Future<void> setVolume(double v) => ctl.setVolume(v);
+  @override
+  Future<void> setPlaybackSpeed(double v) => ctl.setPlaybackSpeed(v);
+  @override
+  Future<void> shutdown() async {
+    ctl.removeListener(notifyListeners);
+    await ctl.dispose();
+  }
+}
+
+class _AudioEng extends _Eng {
+  _AudioEng._(this.p, this.eq, this.loud);
+  final ja.AudioPlayer p;
+  final ja.AndroidEqualizer eq;
+  final ja.AndroidLoudnessEnhancer loud;
+  final List<StreamSubscription<dynamic>> _subs = [];
+  ja.AndroidEqualizerParameters? _eqp;
+  Duration _pos = Duration.zero;
+  Duration _dur = Duration.zero;
+  bool _playing = false;
+  ja.ProcessingState _ps = ja.ProcessingState.idle;
+  double _userSpeed = 1;
+  double _userVol = 1;
+  EditSpec? _spec;
+  File? _orig; // berkas asli (tanpa efek)
+  Duration _offset = Duration.zero; // awal potongan di lagu penuh
+  Duration? _chunkLen; // != null berarti sedang memutar potongan hasil render
+  bool _leaving = false;
+  VoidCallback? onDry; // dipanggil saat kembali ke lagu asli (potongan habis)
+
+  static Future<_AudioEng> open(File f) async {
+    final eq = ja.AndroidEqualizer();
+    final loud = ja.AndroidLoudnessEnhancer();
+    final p = ja.AudioPlayer(
+      audioPipeline: ja.AudioPipeline(androidAudioEffects: [loud, eq]),
+    );
+    final e = _AudioEng._(p, eq, loud);
+    e._orig = f;
+    try {
+      final d = await p.setFilePath(f.path);
+      e._dur = d ?? p.duration ?? Duration.zero;
+      e._subs
+        ..add(p.positionStream.listen((x) {
+          e._pos = x;
+          final cl = e._chunkLen;
+          if (cl != null &&
+              !e._leaving &&
+              x >= cl - const Duration(milliseconds: 250)) {
+            unawaited(e._leaveChunk(e._offset + x));
+          }
+          e.notifyListeners();
+        }))
+        ..add(p.durationStream.listen((x) {
+          if (x != null && e._chunkLen == null) {
+            e._dur = x;
+            e.notifyListeners();
+          }
+        }))
+        ..add(p.playerStateStream.listen((st) {
+          e._playing = st.playing;
+          e._ps = st.processingState;
+          e.notifyListeners();
+        }));
+      try {
+        await eq.setEnabled(true);
+        await loud.setEnabled(true);
+        e._eqp = await eq.parameters;
+      } catch (_) {}
+    } catch (_) {
+      await p.dispose();
+      rethrow;
+    }
+    return e;
+  }
+
+  @override
+  VideoPlayerValue get value => VideoPlayerValue(
+        duration: _dur,
+        position: _pos + _offset,
+        isInitialized: true,
+        isPlaying: _playing && _ps != ja.ProcessingState.completed,
+      );
+
+  @override
+  Future<void> play() async {
+    if (p.processingState == ja.ProcessingState.completed) {
+      await p.seek(Duration.zero);
+    }
+    unawaited(p.play()); // play() baru selesai saat lagu habis, jangan di-await
+  }
+
+  @override
+  Future<void> pause() => p.pause();
+  @override
+  Future<void> seekTo(Duration d) async {
+    final len = _chunkLen;
+    if (len != null) {
+      final rel = d - _offset;
+      if (rel >= Duration.zero && rel < len - const Duration(seconds: 1)) {
+        await p.seek(rel);
+      } else {
+        await _leaveChunk(d); // keluar dari potongan: kembali ke lagu asli
+      }
+      return;
+    }
+    await p.seek(d);
+  }
+
+  @override
+  Future<void> setVolume(double v) {
+    _userVol = v;
+    return _applyAll();
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(double v) {
+    _userSpeed = v;
+    return _applyAll();
+  }
+
+  /// Terapkan tempo, nada, bass, volume dan gaya (EQ) secara real-time.
+  Future<void> applySpec(EditSpec? s) {
+    _spec = s;
+    return _applyAll();
+  }
+
+  /// Ganti berkas sumber (lagu penuh) tanpa memutus pemutaran.
+  Future<void> swapFile(File f, {Duration? at}) async {
+    final abs = at ?? (_offset + p.position);
+    final was = p.playing;
+    _chunkLen = null;
+    _offset = Duration.zero;
+    _leaving = false;
+    await p.setFilePath(f.path, initialPosition: abs);
+    _pos = abs;
+    if (was && !p.playing) unawaited(p.play());
+    await _applyAll();
+  }
+
+  /// Putar potongan pendek hasil render (mulai dari [start], panjang [len])
+  /// supaya efek terdengar hampir seketika. false bila sudah terlambat.
+  Future<bool> loadChunk(File f, Duration start, Duration len) async {
+    final rel = _offset + p.position - start;
+    if (rel < Duration.zero || rel > len - const Duration(seconds: 3)) {
+      return false;
+    }
+    final was = p.playing;
+    _chunkLen = len;
+    _offset = start;
+    _leaving = false;
+    await p.setFilePath(f.path, initialPosition: rel);
+    _pos = rel;
+    if (was && !p.playing) unawaited(p.play());
+    await _applyAll();
+    return true;
+  }
+
+  Future<void> _leaveChunk(Duration abs) async {
+    final o = _orig;
+    if (o == null || _leaving) return;
+    _leaving = true;
+    await swapFile(o, at: abs);
+    onDry?.call();
+    notifyListeners();
+  }
+
+  Future<void> _applyAll() async {
+    final s = _spec;
+    final speed = _cl(_userSpeed * (s?.speed ?? 1.0), .25, 4.0);
+    final pitch = _cl(s?.pitch ?? 1.0, .5, 2.0);
+    final vol = _userVol * (s?.volume ?? 1.0);
+    try {
+      await p.setSpeed(speed);
+      await p.setPitch(pitch);
+      await p.setVolume(vol > 1 ? 1.0 : vol);
+      // di atas 100%: dikeraskan lewat Loudness Enhancer (dalam dB)
+      await loud.setTargetGain(vol > 1 ? 20 * math.log(vol) / math.ln10 : 0.0);
+    } catch (_) {}
+    await _applyEq(s);
+  }
+
+  Future<void> _applyEq(EditSpec? s) async {
+    final prm = _eqp;
+    if (prm == null) return;
+    final bass = s?.bass ?? 0.0;
+    final lofi = s != null && s.style == 4;
+    for (final b in prm.bands) {
+      final f = b.centerFrequency;
+      var g = 0.0;
+      if (f < 150) {
+        g += bass;
+      } else if (f < 500) {
+        g += bass * .5;
+      }
+      if (lofi) {
+        if (f > 3500) {
+          g -= 12;
+        } else if (f > 1500) {
+          g -= 4;
+        }
+        if (f < 100) g -= 6;
+      }
+      try {
+        await b.setGain(_cl(g, prm.minDecibels, prm.maxDecibels));
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<void> shutdown() async {
+    for (final x in _subs) {
+      await x.cancel();
+    }
+    _subs.clear();
+    await p.dispose();
+  }
+}
+
+Future<_Eng> _openEng(File f, bool video) async {
+  if (!video) {
+    try {
+      return await _AudioEng.open(f);
+    } catch (_) {
+      // cadangan: format yang tidak dikenali just_audio
+    }
+  }
+  final ctl = VideoPlayerController.file(f);
+  await ctl.initialize();
+  return _VideoEng(ctl);
+}
+
 class _PlayerHub extends ChangeNotifier {
-  VideoPlayerController? c;
+  _Eng? c;
   String title = '';
   bool video = false;
   bool visible = false;
@@ -2831,6 +3099,8 @@ class _PlayerHub extends ChangeNotifier {
   String liveErr = '';
   Timer? _liveTimer;
   int _liveGen = 0;
+  int _fxShown = -1; // gaya efek yang sedang terdengar (audio); -1 = asli
+  int _fxJob = -2; // gaya yang sedang dirender; -2 = tidak ada
 
   /// EditSpec milik lagu yang sedang diputar. Selama lagunya sama, pilihan
   /// gaya, tempo, nada, bass dan volume tetap tersimpan.
@@ -2840,6 +3110,8 @@ class _PlayerHub extends ChangeNotifier {
       liveSpec = EditSpec()..addListener(_onLiveSpec);
       _liveKey = it.key;
       _liveSpeed = 1.0;
+      _fxShown = -1;
+      _fxJob = -2;
     }
     _liveItem = it;
     return liveSpec!;
@@ -2853,13 +3125,129 @@ class _PlayerHub extends ChangeNotifier {
     _liveKey = '';
     _liveItem = null;
     _liveSpeed = 1.0;
+    _fxShown = -1;
+    _fxJob = -2;
     applying = false;
     liveErr = '';
   }
 
   void _onLiveSpec() {
+    final e = c;
+    final sp = liveSpec;
     _liveTimer?.cancel();
+    if (e is _AudioEng && sp != null) {
+      // tempo, nada, bass, volume: langsung terdengar (real-time)
+      unawaited(e.applySpec(sp));
+      // hanya gema/putar (Slowed+reverb, 8D, Konser) yang dirender
+      _liveTimer = Timer(const Duration(milliseconds: 450), _applyFx);
+      return;
+    }
     _liveTimer = Timer(const Duration(milliseconds: 450), _applyLive);
+  }
+
+  /// Efek gema/putar (Slowed+reverb, 8D, Konser) tidak bisa real-time, jadi
+  /// dirender per potongan: 30 detik dari posisi sekarang dulu (hampir
+  /// seketika), lalu seluruh lagu di belakang layar dan disambung.
+  Future<void> _applyFx() async {
+    final it = _liveItem;
+    final sp = liveSpec;
+    final eng = c;
+    final cur = item;
+    if (it == null || sp == null || eng is! _AudioEng) return;
+    if (cur == null || cur.key != _liveKey || loading) return;
+    final want = sp.needsFx ? sp.style : -1;
+    if (want == _fxJob) return; // sedang dikerjakan
+    if (want == _fxShown) {
+      if (_fxJob != -2) {
+        // pilihan kembali ke yang sudah terdengar: batalkan render lain
+        _liveGen++;
+        _fxJob = -2;
+        applying = false;
+        notifyListeners();
+      }
+      return;
+    }
+    final gen = ++_liveGen;
+    final base = _gen;
+    _fxJob = want;
+    applying = true;
+    liveErr = '';
+    eng.onDry = () {
+      _fxShown = -1; // potongan habis sebelum render penuh selesai
+      notifyListeners();
+    };
+    notifyListeners();
+    try {
+      final src = await _resolveItemFile(it);
+      if (want < 0) {
+        await eng.swapFile(src);
+        _fxShown = -1;
+      } else {
+        final fx = sp.fxFilter()!;
+        final tmp = await getTemporaryDirectory();
+        final stamp = DateTime.now().millisecondsSinceEpoch;
+
+        // 1) potongan pertama (cepat)
+        final start = eng.value.position;
+        final left = eng.value.duration - start;
+        final len = left < const Duration(seconds: 30)
+            ? left
+            : const Duration(seconds: 30);
+        if (len > const Duration(seconds: 5)) {
+          final chunk = '${tmp.path}/fxc-$stamp.m4a';
+          await _ffmpegRun([
+            '-y',
+            '-ss',
+            (start.inMilliseconds / 1000).toStringAsFixed(3),
+            '-i',
+            src.path,
+            '-t',
+            (len.inMilliseconds / 1000).toStringAsFixed(3),
+            '-vn',
+            '-af',
+            fx,
+            '-c:a',
+            'aac',
+            '-b:a',
+            '192k',
+            chunk,
+          ]);
+          if (gen != _liveGen || base != _gen) return;
+          if (await eng.loadChunk(File(chunk), start, len)) {
+            _fxShown = want;
+            applying = false; // sudah terdengar; sisanya di belakang layar
+            notifyListeners();
+          }
+        }
+
+        // 2) seluruh lagu
+        final full = '${tmp.path}/fx-$stamp.m4a';
+        await _ffmpegRun([
+          '-y',
+          '-i',
+          src.path,
+          '-vn',
+          '-af',
+          fx,
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          full,
+        ]);
+        if (gen != _liveGen || base != _gen) return;
+        await eng.swapFile(File(full));
+        _fxShown = want;
+      }
+    } catch (e) {
+      if (gen == _liveGen) liveErr = '$e';
+    } finally {
+      if (gen == _liveGen) {
+        _fxJob = -2;
+        applying = false;
+        notifyListeners();
+      }
+    }
   }
 
   /// Render ulang lagu dengan efek terpilih lalu ganti pemutar tanpa
@@ -2897,15 +3285,16 @@ class _PlayerHub extends ChangeNotifier {
       }
       if (gen != _liveGen || base != _gen) return;
       final origMs = posMs * _liveSpeed;
-      final ctl = VideoPlayerController.file(f);
-      await ctl.initialize();
+      final vc = VideoPlayerController.file(f);
+      await vc.initialize();
       if (gen != _liveGen || base != _gen) {
-        await ctl.dispose();
+        await vc.dispose();
         return;
       }
-      await ctl.setVolume(volume);
-      await ctl.setPlaybackSpeed(speed);
-      await ctl.seekTo(Duration(milliseconds: (origMs / newSpeed).round()));
+      await vc.setVolume(volume);
+      await vc.setPlaybackSpeed(speed);
+      await vc.seekTo(Duration(milliseconds: (origMs / newSpeed).round()));
+      final ctl = _VideoEng(vc);
       await old?.pause();
       old?.removeListener(_tick);
       ctl.addListener(_tick);
@@ -2915,7 +3304,7 @@ class _PlayerHub extends ChangeNotifier {
       notifyListeners();
       if (wasPlaying) await ctl.play();
       if (old != null) {
-        Future<void>.delayed(const Duration(milliseconds: 400), old.dispose);
+        Future<void>.delayed(const Duration(milliseconds: 400), old.shutdown);
       }
     } catch (e) {
       if (gen == _liveGen) liveErr = '$e';
@@ -2931,7 +3320,7 @@ class _PlayerHub extends ChangeNotifier {
     final old = c;
     c = null;
     old?.removeListener(_tick);
-    await old?.dispose();
+    await old?.shutdown();
   }
 
   void _tick() {
@@ -2989,10 +3378,9 @@ class _PlayerHub extends ChangeNotifier {
         }
       });
       if (gen != _gen) return;
-      final ctl = VideoPlayerController.file(f);
-      await ctl.initialize();
+      final ctl = await _openEng(f, video);
       if (gen != _gen) {
-        await ctl.dispose();
+        await ctl.shutdown();
         return;
       }
       await ctl.setVolume(volume);
@@ -3505,7 +3893,7 @@ class _PlayerPageState extends State<_PlayerPage> {
           );
 
     Widget body;
-    if (_hub.video && _hub.ready && c != null) {
+    if (_hub.video && _hub.ready && c is _VideoEng) {
       body = Stack(
         fit: StackFit.expand,
         children: [
@@ -3519,7 +3907,7 @@ class _PlayerPageState extends State<_PlayerPage> {
                 child: SizedBox(
                   width: c.value.size.width,
                   height: c.value.size.height,
-                  child: VideoPlayer(c),
+                  child: VideoPlayer(c.ctl),
                 ),
               ),
             ),
