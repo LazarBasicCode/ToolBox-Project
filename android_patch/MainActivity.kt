@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -23,8 +24,9 @@ import java.io.File
 // perm  : minta izin baca media (supaya unduhan versi lama ikut terbaca)
 // overwrite : timpa isi file yang sudah ada dengan file baru
 // delete    : hapus file di Download
-class MainActivity : FlutterActivity() {
+class MainActivity : AudioServiceActivity() {
     private var permResult: MethodChannel.Result? = null
+    private var notifResult: MethodChannel.Result? = null
 
     private fun mediaPerms(): Array<String> =
         if (Build.VERSION.SDK_INT >= 33)
@@ -47,6 +49,12 @@ class MainActivity : FlutterActivity() {
         if (requestCode == 4417) {
             permResult?.success(hasMediaPerm())
             permResult = null
+        } else if (requestCode == 4418) {
+            notifResult?.success(
+                grantResults.isNotEmpty() &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED
+            )
+            notifResult = null
         }
     }
 
@@ -76,6 +84,19 @@ class MainActivity : FlutterActivity() {
                             } else {
                                 permResult = result
                                 requestPermissions(mediaPerms(), 4417)
+                            }
+                        }
+                        "notif" -> {
+                            if (Build.VERSION.SDK_INT < 33 ||
+                                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                                PackageManager.PERMISSION_GRANTED
+                            ) {
+                                result.success(true)
+                            } else {
+                                notifResult = result
+                                requestPermissions(
+                                    arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4418
+                                )
                             }
                         }
                         "overwrite" -> {

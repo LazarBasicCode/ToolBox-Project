@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter;
 
+import 'package:audio_service/audio_service.dart' as asv;
 import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_kit.dart';
 import 'package:flutter/cupertino.dart' show CupertinoSlider, CupertinoSwitch;
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -25,7 +26,9 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart'
         StreamInfo,
         AudioOnlyStreamInfo,
         VideoOnlyStreamInfo,
-        MuxedStreamInfo;
+        MuxedStreamInfo,
+        StreamManifest,
+        YoutubeApiClient;
 
 // ===========================================================================
 // Konstanta & helper
@@ -400,6 +403,19 @@ class EditSpec extends ChangeNotifier {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LiquidGlassWidgets.initialize();
+  try {
+    final h = _TbHandler();
+    await asv.AudioService.init(
+      builder: () => h,
+      config: const asv.AudioServiceConfig(
+        androidNotificationChannelId: 'com.toolbox.toolbox_app.playback',
+        androidNotificationChannelName: 'Pemutar musik',
+      ),
+    );
+    _hub.addListener(h.sync);
+  } catch (_) {
+    // tanpa notifikasi pun pemutar tetap jalan
+  }
   runApp(
     LiquidGlassWidgets.wrap(
       child: const ToolboxApp(),
@@ -556,7 +572,7 @@ class _ShellState extends State<Shell> {
       if (mounted) setState(() => _bg = TpBackdrop(now: DateTime.now()));
     });
     _Bk.load();
-    _Meta.load();
+    _Meta.ensureLoaded();
     _hub.library = _items;
     _hub.onReplaced = _replaced;
     _Store.load().then((l) {
@@ -686,7 +702,23 @@ class _ShellState extends State<Shell> {
         _buildPages();
       });
       _Store.save(_items);
+      unawaited(_recoverMeta(List<LibItem>.of(all)));
     } catch (_) {}
+  }
+
+  /// Item tanpa catatan meta (mis. setelah pasang ulang): baca judul, artis
+  /// dan cover dari tag di dalam filenya.
+  Future<void> _recoverMeta(List<LibItem> list) async {
+    await _Meta.ensureLoaded();
+    var n = 0;
+    for (final it in list) {
+      if (!mounted) return;
+      if (await _Meta.recover(it)) {
+        n++;
+        if (n % 4 == 0 && mounted) setState(_buildPages);
+      }
+    }
+    if (n > 0 && mounted) setState(_buildPages);
   }
 
   void _openTool(String id) {
@@ -2550,6 +2582,10 @@ class _Meta {
     return d;
   }
 
+  static Future<void>? _ready;
+  static Future<void> ensureLoaded() => _ready ??= load();
+  static final Set<String> _tried = {};
+
   static Future<void> load() async {
     try {
       final f = await _file();
@@ -2582,6 +2618,66 @@ class _Meta {
     await _save();
   }
 
+  /// Setelah aplikasi dipasang ulang catatan meta.json hilang, tapi judul,
+  /// artis dan cover ikut tertanam di dalam file: baca lagi dari file itu.
+  /// true bila ada yang berhasil dipulihkan.
+  static Future<bool> recover(LibItem it) async {
+    if (it.kind == 'image' || _m.containsKey(it.key)) return false;
+    if (!_tried.add(it.key)) return false;
+    final n = it.name.toLowerCase();
+    final isAudio = n.endsWith('.mp3') || n.endsWith('.m4a');
+    if (!isAudio && !n.endsWith('.mp4')) return false;
+    if (it.path.isEmpty || !File(it.path).existsSync()) return false;
+    var title = '';
+    var author = '';
+    var cover = '';
+    try {
+      final tmp = await getTemporaryDirectory();
+      final stamp = DateTime.now().microsecondsSinceEpoch;
+      final txt = '${tmp.path}/meta-$stamp.txt';
+      await _ffmpegRun(['-y', '-i', it.path, '-f', 'ffmetadata', txt]);
+      String unesc(String v) =>
+          v.replaceAllMapped(RegExp(r'\\(.)'), (m) => m.group(1) ?? '');
+      for (final line in await File(txt).readAsLines()) {
+        if (line.startsWith('[')) break; // hanya metadata global
+        final i = line.indexOf('=');
+        if (i <= 0) continue;
+        final k = line.substring(0, i).toLowerCase();
+        final v = unesc(line.substring(i + 1)).trim();
+        if (k == 'title') title = v;
+        if (k == 'artist') author = v;
+      }
+      try {
+        await File(txt).delete();
+      } catch (_) {}
+      {
+        final dir = await coverDir();
+        final dst = '${dir.path}/${_safe('${it.folder}-${it.name}')}.jpg';
+        try {
+          // audio: cover = gambar pertama; video: gambar kedua (setelah videonya)
+          await _ffmpegRun([
+            '-y',
+            '-i',
+            it.path,
+            '-map',
+            isAudio ? '0:v:0' : '0:v:1',
+            '-an',
+            '-frames:v',
+            '1',
+            dst,
+          ]);
+          if (File(dst).existsSync() && File(dst).lengthSync() > 0) {
+            cover = dst;
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    // Tanpa tag pun dicatat (kosong) supaya tidak dibaca berulang kali.
+    _m[it.key] = {'cover': cover, 'author': author, 'title': title};
+    await _save();
+    return title.isNotEmpty || author.isNotEmpty || cover.isNotEmpty;
+  }
+
   static Future<void> copy(String from, String to) async {
     if (from == to) return;
     final v = _m[from];
@@ -2591,19 +2687,103 @@ class _Meta {
   }
 }
 
-/// Simpan foto profil pembuat (cadangan: thumbnail) + nama + judul untuk item.
-Future<void> _saveMeta(LibItem item, MediaInfo info) async {
-  String path = '';
+/// Unduh foto profil pembuat (cadangan: thumbnail) untuk dijadikan cover.
+Future<File?> _fetchCover(MediaInfo info) async {
   final url = info.avatar.isNotEmpty ? info.avatar : info.cover;
-  if (url.isNotEmpty) {
+  if (url.isEmpty) return null;
+  try {
+    return await _httpFetch(
+      url,
+      'cov-${DateTime.now().microsecondsSinceEpoch}.jpg',
+      (_) {},
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Tulis judul, artis dan cover ke DALAM file (ID3 untuk mp3, tag MP4 untuk
+/// m4a/mp4), jadi tetap ada walau aplikasi dipasang ulang atau file dipindah.
+/// Bila gagal / format lain, file dikembalikan apa adanya.
+Future<File> _embedTags(
+  File f, {
+  String title = '',
+  String artist = '',
+  String coverPath = '',
+}) async {
+  final n = f.path.toLowerCase();
+  final isMp3 = n.endsWith('.mp3');
+  final isVideo = n.endsWith('.mp4');
+  if (!isMp3 && !isVideo && !n.endsWith('.m4a')) return f;
+  if (title.isEmpty && artist.isEmpty && coverPath.isEmpty) return f;
+  try {
+    final tmp = await getTemporaryDirectory();
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    String? cover;
+    if (coverPath.isNotEmpty && await File(coverPath).exists()) {
+      final c = '${tmp.path}/tagcov-$stamp.jpg';
+      try {
+        // pastikan benar-benar JPEG (sumbernya bisa webp) dan tidak terlalu besar
+        await _ffmpegRun([
+          '-y',
+          '-i',
+          coverPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          'scale=600:-2',
+          '-q:v',
+          '3',
+          c,
+        ]);
+        cover = c;
+      } catch (_) {}
+    }
+    final ext = isMp3 ? 'mp3' : (isVideo ? 'mp4' : 'm4a');
+    final out = '${tmp.path}/tag-$stamp.$ext';
+    final args = <String>['-y', '-i', f.path];
+    if (cover != null) args.addAll(['-i', cover]);
+    if (isVideo) {
+      args.addAll(['-map', '0:v:0', '-map', '0:a?']);
+    } else {
+      args.addAll(['-map', '0:a']);
+    }
+    if (cover != null) args.addAll(['-map', '1:v']);
+    args.addAll(['-c', 'copy']);
+    if (cover != null) {
+      // cover = trek video ke-2 (video) / ke-1 (audio), ditandai attached_pic
+      args.addAll(['-disposition:v:${isVideo ? 1 : 0}', 'attached_pic']);
+    }
+    if (isMp3) {
+      args.addAll(['-id3v2_version', '3']);
+      if (cover != null) {
+        args.addAll([
+          '-metadata:s:v',
+          'title=Album cover',
+          '-metadata:s:v',
+          'comment=Cover (front)',
+        ]);
+      }
+    }
+    if (title.isNotEmpty) args.addAll(['-metadata', 'title=$title']);
+    if (artist.isNotEmpty) args.addAll(['-metadata', 'artist=$artist']);
+    args.add(out);
+    await _ffmpegRun(args);
+    if (await File(out).length() > 0) return File(out);
+  } catch (_) {}
+  return f;
+}
+
+/// Simpan foto profil pembuat + nama + judul untuk item (di meta.json, sebagai
+/// cadangan cepat; salinan utamanya ada di dalam file).
+Future<void> _saveMeta(LibItem item, MediaInfo info, {File? cover}) async {
+  String path = '';
+  final f = cover ?? await _fetchCover(info);
+  if (f != null) {
     try {
-      final f = await _httpFetch(
-        url,
-        'cov-${DateTime.now().microsecondsSinceEpoch}.jpg',
-        (_) {},
-      );
       final dir = await _Meta.coverDir();
-      final dst = File('${dir.path}/${_safe('${item.folder}-${item.name}')}.jpg');
+      final dst =
+          File('${dir.path}/${_safe('${item.folder}-${item.name}')}.jpg');
       await f.copy(dst.path);
       path = dst.path;
     } catch (_) {}
@@ -3085,6 +3265,13 @@ class _PlayerHub extends ChangeNotifier {
   int repeat = 0; // 0 mati, 1 semua, 2 satu lagu
   bool _ended = false;
   bool _open = false;
+  bool _notifAsked = false;
+
+  Future<void> _askNotif() async {
+    try {
+      await _native.invokeMethod<bool>('notif');
+    } catch (_) {}
+  }
   final math.Random _rnd = math.Random();
 
   bool get ready => c != null && !loading && err.isEmpty;
@@ -3359,6 +3546,10 @@ class _PlayerHub extends ChangeNotifier {
   }) async {
     final gen = ++_gen;
     _resetLive();
+    if (!_notifAsked) {
+      _notifAsked = true;
+      unawaited(_askNotif());
+    }
     this.title = title;
     this.video = video;
     this.item = item;
@@ -3536,6 +3727,125 @@ class _PlayerHub extends ChangeNotifier {
 }
 
 final _PlayerHub _hub = _PlayerHub();
+
+// ===========================================================================
+// Notifikasi media (layar kunci / bar notifikasi) + tombol headset.
+// Mengikuti keadaan _hub: judul, artis, cover, putar/jeda, posisi.
+// ===========================================================================
+
+class _TbHandler extends asv.BaseAudioHandler with asv.SeekHandler {
+  String _sig = '';
+  Duration _lastPos = Duration.zero;
+  DateTime _lastAt = DateTime.now();
+  bool _lastPlaying = false;
+  double _lastSpeed = 1;
+  int _lastDurMs = -1;
+
+  /// Dipanggil tiap _hub berubah; hanya mendorong ke notifikasi bila ada
+  /// perubahan berarti (lagu, putar/jeda, kecepatan, atau loncat posisi).
+  void sync() {
+    final c = _hub.c;
+    final it = _hub.item;
+    if (c == null && !_hub.loading) {
+      if (_sig != 'idle') {
+        _sig = 'idle';
+        _lastPlaying = false;
+        _lastDurMs = -1;
+        mediaItem.add(null);
+        playbackState.add(asv.PlaybackState(
+          processingState: asv.AudioProcessingState.idle,
+          playing: false,
+        ));
+      }
+      return;
+    }
+    final v = c?.value;
+    final playing = v?.isPlaying ?? false;
+    final pos = v?.position ?? Duration.zero;
+    final dur = v?.duration ?? Duration.zero;
+    final eff = _hub.speed *
+        ((c is _AudioEng ? _hub.liveSpec?.speed : null) ?? 1.0);
+    final key = '${it?.key ?? _hub.title}|${_hub.loading}';
+    var push = false;
+    if (key != _sig) {
+      _sig = key;
+      push = true;
+      final cover = it?.coverPath ?? '';
+      _lastDurMs = dur.inMilliseconds;
+      mediaItem.add(asv.MediaItem(
+        id: it?.key ?? _hub.title,
+        title: it?.shownTitle ?? _hub.title,
+        artist: it?.shownArtist,
+        artUri: cover.isNotEmpty && File(cover).existsSync()
+            ? Uri.file(cover)
+            : null,
+        duration: dur > Duration.zero ? dur : null,
+      ));
+    } else if (dur.inMilliseconds > 0 && dur.inMilliseconds != _lastDurMs) {
+      _lastDurMs = dur.inMilliseconds;
+      mediaItem.add(mediaItem.value?.copyWith(duration: dur));
+      push = true;
+    }
+    if (playing != _lastPlaying || eff != _lastSpeed) push = true;
+    final expected = _lastPos +
+        (_lastPlaying
+            ? Duration(
+                milliseconds: (DateTime.now()
+                            .difference(_lastAt)
+                            .inMilliseconds *
+                        _lastSpeed)
+                    .round())
+            : Duration.zero);
+    if ((pos - expected).inMilliseconds.abs() > 1500) push = true; // geser
+    if (!push) return;
+    _lastPos = pos;
+    _lastAt = DateTime.now();
+    _lastPlaying = playing;
+    _lastSpeed = eff;
+    playbackState.add(asv.PlaybackState(
+      controls: [
+        asv.MediaControl.skipToPrevious,
+        playing ? asv.MediaControl.pause : asv.MediaControl.play,
+        asv.MediaControl.skipToNext,
+      ],
+      systemActions: const {
+        asv.MediaAction.seek,
+        asv.MediaAction.seekForward,
+        asv.MediaAction.seekBackward,
+      },
+      androidCompactActionIndices: const [0, 1, 2],
+      processingState: _hub.loading
+          ? asv.AudioProcessingState.loading
+          : asv.AudioProcessingState.ready,
+      playing: playing,
+      updatePosition: pos,
+      bufferedPosition: pos,
+      speed: playing ? eff : 0.0,
+      queueIndex: 0,
+    ));
+  }
+
+  @override
+  Future<void> play() async {
+    final c = _hub.c;
+    if (c != null && !c.value.isPlaying) await _hub.toggle();
+  }
+
+  @override
+  Future<void> pause() async {
+    final c = _hub.c;
+    if (c != null && c.value.isPlaying) await _hub.toggle();
+  }
+
+  @override
+  Future<void> skipToNext() => _hub.next();
+  @override
+  Future<void> skipToPrevious() => _hub.prev();
+  @override
+  Future<void> seek(Duration position) async => _hub.seek(position.inMilliseconds);
+  @override
+  Future<void> stop() => _hub.close();
+}
 
 // ===========================================================================
 // Pemutar mini
@@ -5045,6 +5355,17 @@ Future<LibItem> _replaceItem(
   String mime,
 ) async {
   final sub = old.folder.isEmpty ? 'Toolpack/Edit' : old.folder;
+  final m = _Meta.of(old.key);
+  if (m != null && old.kind != 'image') {
+    // hasil edit kehilangan tag: tanam ulang judul, artis dan cover
+    src = (await _embedTags(
+      File(src),
+      title: m['title'] ?? '',
+      artist: m['author'] ?? '',
+      coverPath: m['cover'] ?? '',
+    ))
+        .path;
+  }
   final same = newName.toLowerCase() == old.name.toLowerCase();
   if (same && old.uri.isNotEmpty) {
     try {
@@ -6153,14 +6474,28 @@ Future<File> _wmPng(String text, Size size) async {
 // ------------------------------------------------------------------ TikTok
 
 Future<MediaInfo> _extractTikTok(String url) async {
-  final r = await http
-      .get(Uri.parse(
-          'https://www.tikwm.com/api/?hd=1&url=${Uri.encodeComponent(url)}'))
-      .timeout(const Duration(seconds: 25));
-  final j = jsonDecode(r.body) as Map<String, dynamic>;
-  if (j['code'] != 0) {
-    throw Exception((j['msg'] ?? 'Link tidak valid').toString());
+  Map<String, dynamic>? j;
+  Object? last;
+  // layanan ini membatasi 1 permintaan/detik: ulangi bila kena batas / gagal
+  for (var i = 0; i < 3; i++) {
+    try {
+      final r = await http
+          .get(Uri.parse(
+              'https://www.tikwm.com/api/?hd=1&url=${Uri.encodeComponent(url)}'))
+          .timeout(const Duration(seconds: 25));
+      final x = jsonDecode(r.body) as Map<String, dynamic>;
+      if (x['code'] == 0 && x['data'] is Map) {
+        j = x;
+        break;
+      }
+      last = (x['msg'] ?? 'Link tidak valid').toString();
+      if (!last.toString().toLowerCase().contains('limit')) break;
+    } catch (e) {
+      last = e;
+    }
+    await Future<void>.delayed(Duration(milliseconds: 1500 + i * 1000));
   }
+  if (j == null) throw Exception('TikTok: ${last ?? 'gagal'}');
   final d = j['data'] as Map<String, dynamic>;
   String abs(Object? u) {
     final s = (u ?? '').toString();
@@ -6203,66 +6538,102 @@ Future<File> _ytDownload(
     final sink = f.openWrite();
     final total = info.size.totalBytes;
     var got = 0;
-    await for (final chunk in yt.videos.streams.get(info)) {
-      sink.add(chunk);
-      got += chunk.length;
-      if (total > 0) onProgress(got / total);
+    try {
+      await for (final chunk in yt.videos.streams.get(info)) {
+        sink.add(chunk);
+        got += chunk.length;
+        if (total > 0) onProgress(got / total);
+      }
+    } finally {
+      await sink.close();
     }
-    await sink.close();
+    if (await f.length() == 0) throw Exception('Unduhan kosong');
     return f;
   } finally {
     yt.close();
   }
 }
 
-Future<MediaInfo> _extractYoutube(String url) async {
-  final yt = YoutubeExplode();
-  try {
-    final v = await yt.videos.get(url);
-    final manifest = await yt.videos.streams.getManifest(v.id);
+// YouTube sering menolak satu jenis klien (403 / "login" / stream kosong),
+// jadi dicoba beberapa klien berurutan sampai ada yang berhasil.
+final List<List<YoutubeApiClient>?> _ytClientSets = [
+  null, // bawaan pustaka
+  [YoutubeApiClient.ios],
+  [YoutubeApiClient.androidVr],
+  [YoutubeApiClient.tv],
+];
 
-    // Audio terbaik (utamakan m4a/AAC agar tidak perlu dikonversi).
-    AudioOnlyStreamInfo? aud;
-    for (final a in manifest.audioOnly) {
-      if (a.container.name != 'mp4') continue;
-      if (aud == null || a.bitrate.bitsPerSecond > aud.bitrate.bitsPerSecond) {
-        aud = a;
-      }
+Future<StreamManifest> _ytManifest(
+    YoutubeExplode yt, String id, List<YoutubeApiClient>? clients) {
+  final f = clients == null
+      ? yt.videos.streams.getManifest(id)
+      : yt.videos.streams.getManifest(id, ytClients: clients);
+  return f.timeout(const Duration(seconds: 25));
+}
+
+AudioOnlyStreamInfo? _ytBestAudio(StreamManifest m) {
+  AudioOnlyStreamInfo? aud;
+  // utamakan m4a/AAC agar tidak perlu dikonversi
+  for (final a in m.audioOnly) {
+    if (a.container.name != 'mp4') continue;
+    if (aud == null || a.bitrate.bitsPerSecond > aud.bitrate.bitsPerSecond) {
+      aud = a;
     }
-    if (aud == null) {
-      for (final a in manifest.audioOnly) {
-        if (aud == null ||
-            a.bitrate.bitsPerSecond > aud.bitrate.bitsPerSecond) {
-          aud = a;
+  }
+  if (aud != null) return aud;
+  for (final a in m.audioOnly) {
+    if (aud == null || a.bitrate.bitsPerSecond > aud.bitrate.bitsPerSecond) {
+      aud = a;
+    }
+  }
+  return aud;
+}
+
+Future<File> _ytGetAudio(
+    String vid, String name, void Function(double) p) async {
+  Object? last;
+  for (final cl in _ytClientSets) {
+    final yt = YoutubeExplode();
+    try {
+      final man = await _ytManifest(yt, vid, cl);
+      final a = _ytBestAudio(man);
+      if (a == null) continue;
+      final f = await _ytDownload(a, name, p);
+      if (a.container.name == 'mp4') return f;
+      final out = File('${f.path}.m4a');
+      await _ffmpegRun(
+          ['-y', '-i', f.path, '-vn', '-c:a', 'aac', '-b:a', '192k', out.path]);
+      return out;
+    } catch (e) {
+      last = e;
+    } finally {
+      yt.close();
+    }
+  }
+  throw Exception('YouTube menolak unduhan suara: ${last ?? 'tidak ada stream'}');
+}
+
+Future<File> _ytGetVideo(
+    String vid, String name, void Function(double) p) async {
+  Object? last;
+  for (final cl in _ytClientSets) {
+    final yt = YoutubeExplode();
+    try {
+      final man = await _ytManifest(yt, vid, cl);
+      final a = _ytBestAudio(man);
+      // video-only mp4 resolusi tertinggi (digabung dengan audio via FFmpeg)
+      VideoOnlyStreamInfo? vo;
+      for (final s in man.videoOnly) {
+        if (s.container.name != 'mp4') continue;
+        if (vo == null ||
+            s.videoResolution.height > vo.videoResolution.height) {
+          vo = s;
         }
       }
-    }
-    // Video-only mp4 resolusi tertinggi (digabung dengan audio via FFmpeg).
-    VideoOnlyStreamInfo? vo;
-    for (final s in manifest.videoOnly) {
-      if (s.container.name != 'mp4') continue;
-      if (vo == null || s.videoResolution.height > vo.videoResolution.height) {
-        vo = s;
-      }
-    }
-    // Cadangan: stream gabungan (maks. 360p).
-    MuxedStreamInfo? mx;
-    for (final s in manifest.muxed) {
-      if (mx == null || s.videoResolution.height > mx.videoResolution.height) {
-        mx = s;
-      }
-    }
-    final audioStream = aud;
-    final voStream = vo;
-    final mxStream = mx;
-
-    Fetcher? videoF;
-    if (voStream != null && audioStream != null) {
-      videoF = (name, p) async {
+      if (vo != null && a != null) {
         final tmp = await getTemporaryDirectory();
-        final vf = await _ytDownload(voStream, '$name.v', (x) => p(x * .75));
-        final af =
-            await _ytDownload(audioStream, '$name.a', (x) => p(.75 + x * .2));
+        final vf = await _ytDownload(vo, '$name.v', (x) => p(x * .75));
+        final af = await _ytDownload(a, '$name.a', (x) => p(.75 + x * .2));
         final out = File('${tmp.path}/$name');
         await _ffmpegRun([
           '-y',
@@ -6273,29 +6644,70 @@ Future<MediaInfo> _extractYoutube(String url) async {
           '-c:v',
           'copy',
           '-c:a',
-          audioStream.container.name == 'mp4' ? 'copy' : 'aac',
+          a.container.name == 'mp4' ? 'copy' : 'aac',
           '-movflags',
           '+faststart',
           out.path,
         ]);
         return out;
-      };
-    } else if (mxStream != null) {
-      videoF = (name, p) => _ytDownload(mxStream, name, p);
+      }
+      // cadangan: stream gabungan (maks. 360p)
+      MuxedStreamInfo? mx;
+      for (final s in man.muxed) {
+        if (mx == null ||
+            s.videoResolution.height > mx.videoResolution.height) {
+          mx = s;
+        }
+      }
+      if (mx != null) return await _ytDownload(mx, name, p);
+    } catch (e) {
+      last = e;
+    } finally {
+      yt.close();
     }
+  }
+  throw Exception('YouTube menolak unduhan video: ${last ?? 'tidak ada stream'}');
+}
 
+Future<MediaInfo> _extractYoutube(String url) async {
+  final yt = YoutubeExplode();
+  try {
+    final v = await yt.videos.get(url).timeout(const Duration(seconds: 25));
+    final vid = v.id.value;
+
+    // Cek ada stream apa saja (coba beberapa klien), untuk menentukan tombol
+    // video / suara. Unduhan sebenarnya mencoba ulang sendiri bila ditolak.
+    StreamManifest? man;
+    Object? last;
+    for (final cl in _ytClientSets) {
+      try {
+        final m = await _ytManifest(yt, vid, cl);
+        if (m.audioOnly.isNotEmpty ||
+            m.videoOnly.isNotEmpty ||
+            m.muxed.isNotEmpty) {
+          man = m;
+          break;
+        }
+      } catch (e) {
+        last = e;
+      }
+    }
+    if (man == null) {
+      throw Exception(
+          'YouTube tidak memberi stream untuk video ini (${last ?? 'kosong'}). '
+          'Coba lagi nanti, atau video ini dibatasi umur / privat.');
+    }
+    final hasAudio = man.audioOnly.isNotEmpty || man.muxed.isNotEmpty;
+    final hasVideo = man.videoOnly.isNotEmpty || man.muxed.isNotEmpty;
+
+    Fetcher? videoF;
+    if (hasVideo) videoF = (name, p) => _ytGetVideo(vid, name, p);
     Fetcher? audioF;
-    if (audioStream != null) {
-      audioF = (name, p) async {
-        final f = await _ytDownload(audioStream, name, p);
-        if (audioStream.container.name == 'mp4') return f;
-        final out = File('${f.path}.m4a');
-        await _ffmpegRun(
-            ['-y', '-i', f.path, '-vn', '-c:a', 'aac', '-b:a', '192k', out.path]);
-        return out;
-      };
+    if (man.audioOnly.isNotEmpty) {
+      audioF = (name, p) => _ytGetAudio(vid, name, p);
+    } else if (hasAudio) {
+      audioF = null; // hanya stream gabungan: suara diambil dari videonya
     }
-
     if (videoF == null && audioF == null) {
       throw Exception('Tidak ada stream yang bisa diunduh untuk video ini');
     }
@@ -6307,7 +6719,7 @@ Future<MediaInfo> _extractYoutube(String url) async {
       avatar = ch.logoUrl;
     } catch (_) {}
     return MediaInfo(
-      id: v.id.value,
+      id: vid,
       title: v.title,
       author: v.author,
       cover: v.thumbnails.highResUrl,
@@ -6341,6 +6753,24 @@ Future<Map<String, String>> _ogTags(String url, {Map<String, String>? ua}) async
   return tags;
 }
 
+/// Ambil nilai string JSON `"key":"..."` dari HTML (juga bentuk ter-escape).
+String? _jsonStr(String html, String key) {
+  for (final re in [
+    RegExp('"$key"\\s*:\\s*"([^"]*)"'),
+    RegExp('\\\\"$key\\\\"\\s*:\\s*\\\\"(.*?)\\\\"'),
+  ]) {
+    final m = re.firstMatch(html);
+    if (m != null && m.group(1)!.isNotEmpty) return _deepUnesc(m.group(1)!);
+  }
+  return null;
+}
+
+/// Rapikan caption jadi judul singkat.
+String _shortTitle(String s, [int max = 80]) {
+  final t = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return t.length > max ? '${t.substring(0, max).trim()}…' : t;
+}
+
 MediaInfo _fromUrls({
   required String site,
   required String id,
@@ -6348,11 +6778,14 @@ MediaInfo _fromUrls({
   required String author,
   String? video,
   String? image,
+  String avatar = '',
 }) {
   return MediaInfo(
     id: id,
     title: title,
     author: author,
+    avatar: avatar,
+    track: title,
     cover: image ?? '',
     video: video == null ? null : (n, p) => _httpFetch(video, n, p),
     image: (image != null && video == null)
@@ -6361,61 +6794,195 @@ MediaInfo _fromUrls({
   );
 }
 
+String _deepUnesc(String s) {
+  var t = s;
+  for (var i = 0; i < 3; i++) {
+    t = t
+        .replaceAll(r'\\/', '/')
+        .replaceAll(r'\/', '/')
+        .replaceAll(r'\\u0026', '&')
+        .replaceAll(r'\u0026', '&')
+        .replaceAll('&amp;', '&');
+  }
+  return t;
+}
+
+/// Cari link video di halaman embed / HTML Instagram (beberapa bentuk JSON).
+String? _igVideoIn(String html) {
+  final pats = <RegExp>[
+    RegExp(r'"video_url"\s*:\s*"([^"]+)"'),
+    RegExp(r'\\"video_url\\"\s*:\s*\\"(.*?)\\"'),
+    RegExp(r'"contentUrl"\s*:\s*"([^"]+\.mp4[^"]*)"'),
+    RegExp(r'<video[^>]+src="([^"]+)"'),
+  ];
+  for (final re in pats) {
+    final m = re.firstMatch(html);
+    if (m != null) {
+      final u = _deepUnesc(m.group(1)!);
+      if (u.startsWith('http')) return u;
+    }
+  }
+  return null;
+}
+
 Future<MediaInfo> _extractInstagram(String url) async {
   final m = RegExp(
-          r'instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)')
+          r'instagram\.com/(?:([A-Za-z0-9_.]+)/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)')
       .firstMatch(url);
   if (m == null) {
     throw Exception('Link Instagram tidak dikenali (post atau reel publik).');
   }
-  final code = m.group(1)!;
+  final code = m.group(2)!;
+  var urlUser = m.group(1) ?? '';
+  if (const {'p', 'reel', 'reels', 'tv'}.contains(urlUser)) urlUser = '';
+  String embedHtml = '';
+  final isReel = RegExp(r'instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:reel|reels|tv)/')
+      .hasMatch(url);
   var tags = <String, String>{};
   try {
     tags = await _ogTags('https://www.instagram.com/p/$code/');
   } catch (_) {}
   var video = tags['og:video:secure_url'] ?? tags['og:video'];
   var image = tags['og:image'];
-  if (video == null && image == null) {
-    final html =
-        await _getText('https://www.instagram.com/p/$code/embed/captioned/');
-    final vm = RegExp(r'"video_url"\s*:\s*"([^"]+)"').firstMatch(html);
-    if (vm != null) video = _unesc(vm.group(1)!);
-    final im =
-        RegExp(r'class="EmbeddedMediaImage"[^>]*src="([^"]+)"').firstMatch(html);
-    if (im != null) image = _unesc(im.group(1)!);
+
+  // 1) halaman embed: biasanya memuat video_url (og: hanya memberi foto).
+  if (video == null) {
+    for (final u in [
+      'https://www.instagram.com/p/$code/embed/captioned/',
+      'https://www.instagram.com/reel/$code/embed/captioned/',
+      'https://www.instagram.com/p/$code/embed/',
+    ]) {
+      try {
+        final html = await _getText(u);
+        if (embedHtml.isEmpty) embedHtml = html;
+        video ??= _igVideoIn(html);
+        if (image == null) {
+          final im = RegExp(r'class="EmbeddedMediaImage"[^>]*src="([^"]+)"')
+              .firstMatch(html);
+          if (im != null) image = _deepUnesc(im.group(1)!);
+        }
+        if (video != null) break;
+      } catch (_) {}
+    }
   }
+
+  // 2) cadangan terakhir: layanan pihak ketiga yang menyajikan og:video.
+  if (video == null) {
+    for (final host in ['www.kkinstagram.com', 'www.ddinstagram.com']) {
+      try {
+        final t = await _ogTags(
+            'https://$host/${isReel ? 'reel' : 'p'}/$code/',
+            ua: _fbUa);
+        final v = t['og:video:secure_url'] ?? t['og:video'];
+        if (v != null && v.startsWith('http')) {
+          video = v;
+          image ??= t['og:image'];
+          for (final e in t.entries) {
+            tags.putIfAbsent(e.key, () => e.value);
+          }
+          break;
+        }
+      } catch (_) {}
+    }
+  }
+
   if (video == null && image == null) {
     throw Exception(
         'Media tidak ditemukan. Hanya post/reel publik, dan Instagram sering memblokir permintaan seperti ini.');
   }
+  // Reel / tv harus video: jangan diam-diam jatuh ke foto.
+  if (video == null && isReel) {
+    throw Exception(
+        'Video reel tidak bisa diambil (Instagram memblokir). Coba lagi nanti.');
+  }
+  // Foto profil + nama akun dari halaman embed (bila belum diambil, ambil).
+  if (embedHtml.isEmpty) {
+    try {
+      embedHtml =
+          await _getText('https://www.instagram.com/p/$code/embed/captioned/');
+    } catch (_) {}
+  }
+  var avatar = '';
+  var user = urlUser;
+  if (embedHtml.isNotEmpty) {
+    final a = RegExp(r'class="Avatar[^"]*"[^>]*>\s*<img[^>]+src="([^"]+)"')
+            .firstMatch(embedHtml)
+            ?.group(1) ??
+        _jsonStr(embedHtml, 'profile_pic_url');
+    if (a != null) avatar = _deepUnesc(a);
+    if (user.isEmpty) {
+      user = RegExp(r'class="UsernameText"[^>]*>([^<]+)<')
+              .firstMatch(embedHtml)
+              ?.group(1)
+              ?.trim() ??
+          _jsonStr(embedHtml, 'username') ??
+          '';
+    }
+  }
+  final ogTitle = tags['og:title'] ?? '';
+  final who = RegExp(r'^(.*?)\s+(?:on|di)\s+Instagram', caseSensitive: false)
+      .firstMatch(ogTitle)
+      ?.group(1)
+      ?.trim();
+  // og:title berbentuk: Nama on Instagram: "caption"
+  final cap = RegExp(r'Instagram:\s*[\u201c"](.*)[\u201d"]?\s*$', dotAll: true)
+      .firstMatch(ogTitle)
+      ?.group(1);
+  final title = (cap != null && cap.trim().isNotEmpty)
+      ? _shortTitle(cap)
+      : (user.isNotEmpty ? 'Instagram @$user' : 'Instagram $code');
   return _fromUrls(
     site: 'instagram',
     id: code,
-    title: tags['og:title'] ?? 'Instagram',
-    author: '',
+    title: title,
+    author: user.isNotEmpty ? user : (who ?? ''),
     video: video,
     image: image,
+    avatar: avatar,
   );
 }
 
 Future<MediaInfo> _extractThreads(String url) async {
-  final m = RegExp(r'threads\.(?:net|com)/@[A-Za-z0-9_.]+/post/([A-Za-z0-9_-]+)')
+  final m = RegExp(r'threads\.(?:net|com)/@([A-Za-z0-9_.]+)/post/([A-Za-z0-9_-]+)')
       .firstMatch(url);
   if (m == null) throw Exception('Link Threads tidak dikenali (post publik).');
   final tags = await _ogTags(url);
-  final video = tags['og:video:secure_url'] ?? tags['og:video'];
+  var video = tags['og:video:secure_url'] ?? tags['og:video'];
   final image = tags['og:image'];
+  var avatar = '';
+  String html = '';
+  try {
+    html = await _getText(url);
+    avatar = _jsonStr(html, 'profile_pic_url') ?? '';
+  } catch (_) {}
+  if (video == null) {
+    // og: hanya memberi foto: cari video di data halaman
+    try {
+      if (html.isEmpty) html = await _getText(url);
+      final vm = RegExp(r'"video_versions"\s*:\s*\[\s*\{[^\]]*?"url"\s*:\s*"([^"]+)"')
+          .firstMatch(html);
+      if (vm != null) {
+        final u = _deepUnesc(vm.group(1)!);
+        if (u.startsWith('http')) video = u;
+      }
+      video ??= _igVideoIn(html);
+    } catch (_) {}
+  }
   if (video == null && image == null) {
     throw Exception(
         'Media tidak ditemukan. Hanya post publik yang berisi video atau foto.');
   }
+  final desc = tags['og:description'] ?? '';
   return _fromUrls(
     site: 'threads',
-    id: m.group(1)!,
-    title: tags['og:title'] ?? 'Threads',
-    author: '',
+    id: m.group(2)!,
+    title: desc.trim().isNotEmpty
+        ? _shortTitle(desc)
+        : 'Threads @${m.group(1)}',
+    author: m.group(1)!,
     video: video,
     image: image,
+    avatar: avatar,
   );
 }
 
@@ -6457,8 +7024,28 @@ Future<MediaInfo> _extractTelegram(String url) async {
     author: ch,
     cover: thumb ?? photo ?? '',
     video: video == null ? null : (n, p) => _httpFetch(video, n, p),
-    audio: audio == null ? null : (n, p) => _httpFetch(audio, n, p),
-    audioExt: 'ogg',
+    audio: audio == null
+        ? null
+        : (n, p) async {
+            // audio Telegram umumnya ogg: ubah ke m4a supaya tag + cover bisa
+            // ditanam dan bisa diputar di mana saja
+            final src = await _httpFetch(audio, '$n.src', (x) => p(x * .8));
+            final out = File('${src.path}.m4a');
+            await _ffmpegRun([
+              '-y',
+              '-i',
+              src.path,
+              '-vn',
+              '-c:a',
+              'aac',
+              '-b:a',
+              '192k',
+              out.path,
+            ]);
+            p(1);
+            return out;
+          },
+    audioExt: 'm4a',
     image: (photo != null && video == null)
         ? (n, p) => _httpFetch(photo, n, p)
         : null,
@@ -7831,6 +8418,10 @@ class _MediaCardState extends State<MediaCard> {
 
   // --------------------------------------------------------------- simpan
 
+  String _tagTitle = '';
+  String _tagArtist = '';
+  File? _tagCover;
+
   Future<LibItem> _save(
     File f,
     String sub,
@@ -7838,6 +8429,14 @@ class _MediaCardState extends State<MediaCard> {
     String mime,
     String kind,
   ) async {
+    if (kind != 'image') {
+      f = await _embedTags(
+        f,
+        title: _tagTitle,
+        artist: _tagArtist,
+        coverPath: _tagCover?.path ?? '',
+      );
+    }
     final r = await _native.invokeMapMethod<String, String>('save', {
       'path': f.path,
       'sub': sub,
@@ -7869,6 +8468,10 @@ class _MediaCardState extends State<MediaCard> {
       final tmp = await getTemporaryDirectory();
       final customWm = kind == Kind.video && _wmKind == 2;
       final LibItem item;
+      // cover + judul + artis ikut ditanam ke dalam file saat disimpan
+      _tagTitle = info.track.isNotEmpty ? info.track : info.title;
+      _tagArtist = info.author;
+      _tagCover = kind == Kind.photo ? null : await _fetchCover(info);
 
       void onStatus(String m) {
         if (mounted) {
@@ -7965,7 +8568,7 @@ class _MediaCardState extends State<MediaCard> {
         await _makeCustom(out, audio, adur);
         item = await _save(File(out), _folder(kind), name, 'video/mp4', 'video');
       }
-      if (kind != Kind.photo) await _saveMeta(item, info);
+      if (kind != Kind.photo) await _saveMeta(item, info, cover: _tagCover);
       widget.onSaved(item);
       if (mounted) setState(() => _status = 'Selesai ✓ Download/${item.folder}');
     } catch (e) {
