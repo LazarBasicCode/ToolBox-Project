@@ -8,8 +8,10 @@ plugins {
 
 android {
     namespace = "id.toolpack.toolbox"
-    // Library AndroidX terbaru mewajibkan compileSdk 36; perilaku runtime tetap mengikuti targetSdk 35.
-    compileSdk = 36
+    // backdrop 2.0.0 mewajibkan compileSdk 37. Ini hanya membuka API untuk dikompilasi;
+    // perilaku runtime tetap mengikuti targetSdk 35. AGP 8.13 merekomendasikan maksimum 36,
+    // peringatannya dimatikan lewat android.suppressUnsupportedCompileSdk di gradle.properties.
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "id.toolpack.toolbox"
