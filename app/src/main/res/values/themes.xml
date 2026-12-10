@@ -1,8 +1,0 @@
-<resources>
-    <style name="Theme.Toolbox" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#FF1F1E1C</item>
-        <item name="android:statusBarColor">@android:color/transparent</item>
-        <item name="android:navigationBarColor">@android:color/transparent</item>
-        <item name="android:windowLightStatusBar">false</item>
-    </style>
-</resources>

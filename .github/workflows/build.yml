@@ -56,7 +56,7 @@ jobs:
       - name: Build APK (ulangi bila unduhan Gradle ditolak / 429)
         run: |
           for i in 1 2 3 4 5; do
-            if flutter build apk --release --target-platform android-arm64; then
+            if flutter build apk --release --target-platform android-arm64 --dart-define=RIZKY_API_KEY="${{ secrets.RIZKY_API_KEY }}"; then
               exit 0
             fi
             echo "Build gagal (percobaan $i). Menunggu sebelum mengulang..."
