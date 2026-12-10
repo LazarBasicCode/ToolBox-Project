@@ -420,8 +420,10 @@ Future<void> main() async {
       ),
     );
     _hub.addListener(h.sync);
-  } catch (_) {
+    _diagNotif = 'aktif';
+  } catch (e) {
     // tanpa notifikasi pun pemutar tetap jalan
+    _diagNotif = _noNotif ? 'mati (mode aman)' : 'gagal: $e';
   }
   runApp(
     LiquidGlassWidgets.wrap(
@@ -3006,6 +3008,13 @@ class _TpMarqueeState extends State<TpMarquee>
 bool _noFx = false;
 bool _noNotif = false;
 String _safeNote = '';
+String _diagEngine = '-';
+String _diagNotif = '-';
+String _diagErr = '';
+
+String _diagText() =>
+    'Mesin: $_diagEngine • efek: ${_noFx ? 'mati' : 'aktif'} • notifikasi: $_diagNotif'
+    '${_diagErr.isEmpty ? '' : '\n$_diagErr'}';
 
 Future<File> _flagFile(String n) async =>
     File('${(await getApplicationSupportDirectory()).path}/$n');
@@ -3025,16 +3034,27 @@ Future<void> _disarmTry(String n) async {
 
 Future<void> _initSafety() async {
   try {
-    for (final e in {'try_fx': 'no_fx', 'try_notif': 'no_notif'}.entries) {
-      final t = await _flagFile(e.key);
-      if (await t.exists()) {
-        // percobaan terakhir tidak selesai (crash): matikan fitur itu
-        await (await _flagFile(e.value)).writeAsString('1');
-        try {
-          await t.delete();
-        } catch (_) {}
-      }
+    // versi lama menandai terlalu luas: sekali saja, hapus tanda lama
+    final v2 = await _flagFile('safety_v2');
+    if (!await v2.exists()) {
+      await _disarmTry('no_fx');
+      await _disarmTry('no_notif');
+      await _disarmTry('try_fx');
+      await _disarmTry('try_notif');
+      await v2.writeAsString('1');
     }
+    final tf = await _flagFile('try_fx');
+    final tn = await _flagFile('try_notif');
+    final hadFx = await tf.exists();
+    final hadNotif = await tn.exists();
+    // Bila keduanya sedang dicoba saat crash, penyebabnya belum jelas: matikan
+    // efek dulu saja (paling dicurigai); notifikasi dicoba lagi.
+    if (hadFx) await (await _flagFile('no_fx')).writeAsString('1');
+    if (hadNotif && !hadFx) {
+      await (await _flagFile('no_notif')).writeAsString('1');
+    }
+    await _disarmTry('try_fx');
+    await _disarmTry('try_notif');
     _noFx = await (await _flagFile('no_fx')).exists();
     _noNotif = await (await _flagFile('no_notif')).exists();
   } catch (_) {}
@@ -3279,7 +3299,9 @@ class _AudioEng extends _Eng {
       await p.setVolume(vol > 1 ? 1.0 : vol);
       // di atas 100%: dikeraskan lewat Loudness Enhancer (dalam dB)
       await loud?.setTargetGain(vol > 1 ? 20 * math.log(vol) / math.ln10 : 0.0);
-    } catch (_) {}
+    } catch (e) {
+      _diagErr = 'efek gagal: $e';
+    }
     await _applyEq(s);
   }
 
@@ -3325,24 +3347,33 @@ class _AudioEng extends _Eng {
 Future<_Eng> _openEngUri(String uri, bool video) async {
   if (!video) {
     try {
-      return await _AudioEng.open(null, uri: uri);
-    } catch (_) {}
+      final e = await _AudioEng.open(null, uri: uri);
+      _diagEngine = 'just_audio';
+      return e;
+    } catch (e) {
+      _diagErr = 'just_audio gagal: $e';
+    }
   }
   final ctl = VideoPlayerController.contentUri(Uri.parse(uri));
   await ctl.initialize();
+  _diagEngine = 'video_player';
   return _VideoEng(ctl);
 }
 
 Future<_Eng> _openEng(File f, bool video) async {
   if (!video) {
     try {
-      return await _AudioEng.open(f);
-    } catch (_) {
+      final e = await _AudioEng.open(f);
+      _diagEngine = 'just_audio';
+      return e;
+    } catch (e) {
       // cadangan: format yang tidak dikenali just_audio
+      _diagErr = 'just_audio gagal: $e';
     }
   }
   final ctl = VideoPlayerController.file(f);
   await ctl.initialize();
+  _diagEngine = 'video_player';
   return _VideoEng(ctl);
 }
 
@@ -4245,6 +4276,7 @@ class _PlayerPageState extends State<_PlayerPage> {
             onChanged: _hub.setVolume,
           ),
           const TpNote('Bass, gaya suara dan nada ada di menu Edit.'),
+          TpNote(_diagText()),
           const TpDivider(),
           TpItem(
             title: 'Atur ulang tempo',
