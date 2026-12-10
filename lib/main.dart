@@ -311,6 +311,22 @@ class EditSpec extends ChangeNotifier {
   bool get needsFx => _fxRender.contains(style);
   String? fxFilter() => needsFx ? _styles[style].fx.join(',') : null;
 
+  /// Bagian yang harus dirender (tidak bisa real-time). Tempo dan nada selalu
+  /// real-time. Bila efek bawaan Android mati ([bassVol] true), bass, penguatan
+  /// volume (>100%) dan Lo-fi ikut dirender.
+  String? renderFilter({required bool bassVol}) {
+    final parts = <String>[];
+    if (needsFx || (bassVol && style == 4)) parts.addAll(_styles[style].fx);
+    if (bassVol) {
+      if (bass.abs() > .05) parts.add('bass=g=${bass.toStringAsFixed(1)}');
+      if (volume > 1.005) parts.add('volume=${volume.toStringAsFixed(2)}');
+      if (bass > .05 || volume > 1.005) {
+        parts.add('alimiter=limit=0.95:level=0');
+      }
+    }
+    return parts.isEmpty ? null : parts.join(',');
+  }
+
   /// Kecepatan total (gaya x tempo). Video dipercepat/diperlambat sama persis.
   double get speed => _styles[style].speed * tempo;
   double get pitch =>
@@ -3420,8 +3436,8 @@ class _PlayerHub extends ChangeNotifier {
   String liveErr = '';
   Timer? _liveTimer;
   int _liveGen = 0;
-  int _fxShown = -1; // gaya efek yang sedang terdengar (audio); -1 = asli
-  int _fxJob = -2; // gaya yang sedang dirender; -2 = tidak ada
+  String _fxShown = ''; // filter render yang sedang terdengar; '' = asli
+  String? _fxJob; // filter yang sedang dirender; null = tidak ada
 
   /// EditSpec milik lagu yang sedang diputar. Selama lagunya sama, pilihan
   /// gaya, tempo, nada, bass dan volume tetap tersimpan.
@@ -3431,8 +3447,8 @@ class _PlayerHub extends ChangeNotifier {
       liveSpec = EditSpec()..addListener(_onLiveSpec);
       _liveKey = it.key;
       _liveSpeed = 1.0;
-      _fxShown = -1;
-      _fxJob = -2;
+      _fxShown = '';
+      _fxJob = null;
     }
     _liveItem = it;
     return liveSpec!;
@@ -3446,8 +3462,8 @@ class _PlayerHub extends ChangeNotifier {
     _liveKey = '';
     _liveItem = null;
     _liveSpeed = 1.0;
-    _fxShown = -1;
-    _fxJob = -2;
+    _fxShown = '';
+    _fxJob = null;
     applying = false;
     liveErr = '';
   }
@@ -3476,13 +3492,13 @@ class _PlayerHub extends ChangeNotifier {
     final cur = item;
     if (it == null || sp == null || eng is! _AudioEng) return;
     if (cur == null || cur.key != _liveKey || loading) return;
-    final want = sp.needsFx ? sp.style : -1;
+    final want = sp.renderFilter(bassVol: _noFx) ?? '';
     if (want == _fxJob) return; // sedang dikerjakan
     if (want == _fxShown) {
-      if (_fxJob != -2) {
+      if (_fxJob != null) {
         // pilihan kembali ke yang sudah terdengar: batalkan render lain
         _liveGen++;
-        _fxJob = -2;
+        _fxJob = null;
         applying = false;
         notifyListeners();
       }
@@ -3494,18 +3510,18 @@ class _PlayerHub extends ChangeNotifier {
     applying = true;
     liveErr = '';
     eng.onDry = () {
-      _fxShown = -1; // potongan habis sebelum render penuh selesai
+      _fxShown = ''; // potongan habis sebelum render penuh selesai
       notifyListeners();
     };
     notifyListeners();
     try {
       final src = await _resolveItemFile(it);
       eng._orig ??= src;
-      if (want < 0) {
+      if (want.isEmpty) {
         await eng.swapFile(src);
-        _fxShown = -1;
+        _fxShown = '';
       } else {
-        final fx = sp.fxFilter()!;
+        final fx = want;
         final tmp = await getTemporaryDirectory();
         final stamp = DateTime.now().millisecondsSinceEpoch;
 
@@ -3565,7 +3581,7 @@ class _PlayerHub extends ChangeNotifier {
       if (gen == _liveGen) liveErr = '$e';
     } finally {
       if (gen == _liveGen) {
-        _fxJob = -2;
+        _fxJob = null;
         applying = false;
         notifyListeners();
       }
