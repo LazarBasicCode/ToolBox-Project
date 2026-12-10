@@ -3021,6 +3021,10 @@ class _TpMarqueeState extends State<TpMarquee>
 // aman (beberapa detik kemudian, atau saat aplikasi ke latar secara normal).
 // ===========================================================================
 
+/// Efek bawaan Android (equalizer / pengeras suara) tidak andal di sebagian HP
+/// (bisa crash atau diam-diam tidak berbunyi). Bass, volume di atas 100% dan
+/// Lo-fi karena itu selalu dirender lewat FFmpeg, yang terbukti bekerja.
+const bool _kNativeFx = false;
 bool _noFx = false;
 bool _noNotif = false;
 String _safeNote = '';
@@ -3029,7 +3033,7 @@ String _diagNotif = '-';
 String _diagErr = '';
 
 String _diagText() =>
-    'Mesin: $_diagEngine • efek: ${_noFx ? 'mati' : 'aktif'} • notifikasi: $_diagNotif'
+    'Mesin: $_diagEngine • bass/volume: ${(_kNativeFx && !_noFx) ? 'bawaan Android' : 'render'} • notifikasi: $_diagNotif'
     '${_diagErr.isEmpty ? '' : '\n$_diagErr'}';
 
 Future<File> _flagFile(String n) async =>
@@ -3078,7 +3082,7 @@ Future<void> _initSafety() async {
 }
 
 void _refreshSafeNote() {
-  _safeNote = (_noFx || _noNotif) ? 'Mode aman (ketuk untuk coba lagi)' : '';
+  _safeNote = _noNotif ? 'Notifikasi dimatikan (ketuk untuk coba lagi)' : '';
 }
 
 Future<void> _resetSafety() async {
@@ -3156,7 +3160,7 @@ class _AudioEng extends _Eng {
   VoidCallback? onDry; // dipanggil saat kembali ke lagu asli (potongan habis)
 
   static Future<_AudioEng> open(File? f, {String? uri}) async {
-    final useFx = !_noFx;
+    final useFx = _kNativeFx && !_noFx;
     if (useFx) await _armTry('try_fx');
     final eq = useFx ? ja.AndroidEqualizer() : null;
     final loud = useFx ? ja.AndroidLoudnessEnhancer() : null;
@@ -3492,7 +3496,7 @@ class _PlayerHub extends ChangeNotifier {
     final cur = item;
     if (it == null || sp == null || eng is! _AudioEng) return;
     if (cur == null || cur.key != _liveKey || loading) return;
-    final want = sp.renderFilter(bassVol: _noFx) ?? '';
+    final want = sp.renderFilter(bassVol: !_kNativeFx || _noFx) ?? '';
     if (want == _fxJob) return; // sedang dikerjakan
     if (want == _fxShown) {
       if (_fxJob != null) {
@@ -3578,7 +3582,10 @@ class _PlayerHub extends ChangeNotifier {
         _fxShown = want;
       }
     } catch (e) {
-      if (gen == _liveGen) liveErr = '$e';
+      if (gen == _liveGen) {
+        liveErr = '$e';
+        _diagErr = 'render gagal: $e';
+      }
     } finally {
       if (gen == _liveGen) {
         _fxJob = null;
@@ -4458,7 +4465,7 @@ class _PlayerPageState extends State<_PlayerPage> {
         final canEdit = it != null && it.kind != 'image';
         final live = _hub.liveSpec;
         final chip = _hub.liveErr.isNotEmpty
-            ? 'Gagal menerapkan efek'
+            ? 'Gagal: ${_hub.liveErr.replaceAll('\n', ' ')}'
             : _hub.applying
                 ? 'Menerapkan efek...'
                 : (live != null && live.soundChanged)
