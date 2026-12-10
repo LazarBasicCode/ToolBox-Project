@@ -403,7 +403,10 @@ class EditSpec extends ChangeNotifier {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LiquidGlassWidgets.initialize();
+  await _initSafety();
+  WidgetsBinding.instance.addObserver(_SafetyObs());
   try {
+    if (_noNotif) throw Exception('notifikasi dimatikan (mode aman)');
     final h = _TbHandler();
     await asv.AudioService.init(
       builder: () => h,
@@ -2993,6 +2996,74 @@ class _TpMarqueeState extends State<TpMarquee>
 // Android), video tetap memakai video_player.
 // ===========================================================================
 
+// ===========================================================================
+// Mode aman: bila aplikasi crash tepat saat mencoba fitur berisiko (efek audio
+// bawaan Android / layanan notifikasi), fitur itu dimatikan otomatis pada
+// pembukaan berikutnya. Penanda ditulis sebelum mencoba dan dihapus bila
+// aman (beberapa detik kemudian, atau saat aplikasi ke latar secara normal).
+// ===========================================================================
+
+bool _noFx = false;
+bool _noNotif = false;
+String _safeNote = '';
+
+Future<File> _flagFile(String n) async =>
+    File('${(await getApplicationSupportDirectory()).path}/$n');
+
+Future<void> _armTry(String n) async {
+  try {
+    await (await _flagFile(n)).writeAsString('1');
+  } catch (_) {}
+}
+
+Future<void> _disarmTry(String n) async {
+  try {
+    final f = await _flagFile(n);
+    if (await f.exists()) await f.delete();
+  } catch (_) {}
+}
+
+Future<void> _initSafety() async {
+  try {
+    for (final e in {'try_fx': 'no_fx', 'try_notif': 'no_notif'}.entries) {
+      final t = await _flagFile(e.key);
+      if (await t.exists()) {
+        // percobaan terakhir tidak selesai (crash): matikan fitur itu
+        await (await _flagFile(e.value)).writeAsString('1');
+        try {
+          await t.delete();
+        } catch (_) {}
+      }
+    }
+    _noFx = await (await _flagFile('no_fx')).exists();
+    _noNotif = await (await _flagFile('no_notif')).exists();
+  } catch (_) {}
+  _refreshSafeNote();
+}
+
+void _refreshSafeNote() {
+  _safeNote = (_noFx || _noNotif) ? 'Mode aman (ketuk untuk coba lagi)' : '';
+}
+
+Future<void> _resetSafety() async {
+  await _disarmTry('no_fx');
+  await _disarmTry('no_notif');
+  _noFx = false;
+  _noNotif = false;
+  _refreshSafeNote();
+  _hub.touch();
+}
+
+class _SafetyObs with WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _disarmTry('try_fx');
+      _disarmTry('try_notif');
+    }
+  }
+}
+
 abstract class _Eng extends ChangeNotifier {
   VideoPlayerValue get value;
   Future<void> play();
@@ -3031,8 +3102,8 @@ class _VideoEng extends _Eng {
 class _AudioEng extends _Eng {
   _AudioEng._(this.p, this.eq, this.loud);
   final ja.AudioPlayer p;
-  final ja.AndroidEqualizer eq;
-  final ja.AndroidLoudnessEnhancer loud;
+  final ja.AndroidEqualizer? eq;
+  final ja.AndroidLoudnessEnhancer? loud;
   final List<StreamSubscription<dynamic>> _subs = [];
   ja.AndroidEqualizerParameters? _eqp;
   Duration _pos = Duration.zero;
@@ -3049,10 +3120,14 @@ class _AudioEng extends _Eng {
   VoidCallback? onDry; // dipanggil saat kembali ke lagu asli (potongan habis)
 
   static Future<_AudioEng> open(File? f, {String? uri}) async {
-    final eq = ja.AndroidEqualizer();
-    final loud = ja.AndroidLoudnessEnhancer();
+    final useFx = !_noFx;
+    if (useFx) await _armTry('try_fx');
+    final eq = useFx ? ja.AndroidEqualizer() : null;
+    final loud = useFx ? ja.AndroidLoudnessEnhancer() : null;
     final p = ja.AudioPlayer(
-      audioPipeline: ja.AudioPipeline(androidAudioEffects: [loud, eq]),
+      audioPipeline: useFx
+          ? ja.AudioPipeline(androidAudioEffects: [loud!, eq!])
+          : null,
     );
     final e = _AudioEng._(p, eq, loud);
     e._orig = f;
@@ -3087,10 +3162,14 @@ class _AudioEng extends _Eng {
         // efek bawaan Android kadang lambat / tidak ada di sebagian HP:
         // jangan sampai menahan lagu untuk mulai diputar
         const t = Duration(seconds: 4);
-        await eq.setEnabled(true).timeout(t);
-        await loud.setEnabled(true).timeout(t);
-        e._eqp = await eq.parameters.timeout(t);
+        await eq?.setEnabled(true).timeout(t);
+        await loud?.setEnabled(true).timeout(t);
+        e._eqp = await eq?.parameters.timeout(t);
       } catch (_) {}
+      if (useFx) {
+        // lolos beberapa detik tanpa crash: aman
+        Timer(const Duration(seconds: 6), () => _disarmTry('try_fx'));
+      }
     } catch (_) {
       await p.dispose();
       rethrow;
@@ -3199,7 +3278,7 @@ class _AudioEng extends _Eng {
       await p.setPitch(pitch);
       await p.setVolume(vol > 1 ? 1.0 : vol);
       // di atas 100%: dikeraskan lewat Loudness Enhancer (dalam dB)
-      await loud.setTargetGain(vol > 1 ? 20 * math.log(vol) / math.ln10 : 0.0);
+      await loud?.setTargetGain(vol > 1 ? 20 * math.log(vol) / math.ln10 : 0.0);
     } catch (_) {}
     await _applyEq(s);
   }
@@ -3288,6 +3367,8 @@ class _PlayerHub extends ChangeNotifier {
   bool _ended = false;
   bool _open = false;
   bool _notifAsked = false;
+
+  void touch() => notifyListeners();
 
   Future<void> _askNotif() async {
     try {
@@ -3781,6 +3862,7 @@ class _TbHandler extends asv.BaseAudioHandler with asv.SeekHandler {
   bool _lastPlaying = false;
   double _lastSpeed = 1;
   int _lastDurMs = -1;
+  bool _armed = false;
 
   /// Dipanggil tiap _hub berubah; hanya mendorong ke notifikasi bila ada
   /// perubahan berarti (lagu, putar/jeda, kecepatan, atau loncat posisi).
@@ -3839,6 +3921,12 @@ class _TbHandler extends asv.BaseAudioHandler with asv.SeekHandler {
             : Duration.zero);
     if ((pos - expected).inMilliseconds.abs() > 1500) push = true; // geser
     if (!push) return;
+    if (playing && !_armed) {
+      // layanan notifikasi baru dimulai: awasi apakah aman
+      _armed = true;
+      unawaited(_armTry('try_notif'));
+      Timer(const Duration(seconds: 8), () => _disarmTry('try_notif'));
+    }
     _lastPos = pos;
     _lastAt = DateTime.now();
     _lastPlaying = playing;
@@ -4327,7 +4415,7 @@ class _PlayerPageState extends State<_PlayerPage> {
                 ? 'Menerapkan efek...'
                 : (live != null && live.soundChanged)
                     ? _soundSummary(live)
-                    : '';
+                    : _safeNote;
 
         SliderThemeData sl() => SliderTheme.of(context).copyWith(
               trackHeight: 5,
@@ -4539,7 +4627,11 @@ class _PlayerPageState extends State<_PlayerPage> {
                                       child: Center(
                                         child: chip.isEmpty
                                             ? const SizedBox.shrink()
-                                            : Container(
+                                            : GestureDetector(
+                                                onTap: chip == _safeNote
+                                                    ? _resetSafety
+                                                    : null,
+                                                child: Container(
                                                 padding:
                                                     const EdgeInsets.symmetric(
                                                         horizontal: 10,
@@ -4559,6 +4651,7 @@ class _PlayerPageState extends State<_PlayerPage> {
                                                       color: Colors.white70,
                                                       fontSize: 12),
                                                 ),
+                                              ),
                                               ),
                                       ),
                                     ),
