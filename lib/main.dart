@@ -6513,7 +6513,7 @@ final _sites = <SiteDef>[
     desc: 'Video dan audio',
     icon: Icons.play_arrow_rounded,
     hint: 'Tempel link YouTube di sini',
-    extract: _chain([_extractViaApi, _extractYoutube]),
+    extract: _chain([_extractYoutubeHybrid, _extractYoutube]),
   ),
   SiteDef(
     id: 'instagram',
@@ -6521,7 +6521,7 @@ final _sites = <SiteDef>[
     desc: 'Video dan audio dari post / reel publik',
     icon: Icons.camera_alt_rounded,
     hint: 'Tempel link post atau reel Instagram',
-    extract: _chain([_extractViaApi, _extractInstagram]),
+    extract: _chainPreferMedia([_extractViaApi, _extractInstagram]),
   ),
   SiteDef(
     id: 'threads',
@@ -6529,7 +6529,7 @@ final _sites = <SiteDef>[
     desc: 'Video, audio, dan foto dari post publik',
     icon: Icons.alternate_email_rounded,
     hint: 'Tempel link post Threads',
-    extract: _chain([_extractViaApi, _extractThreads]),
+    extract: _chainPreferMedia([_extractViaApi, _extractThreads]),
   ),
   SiteDef(
     id: 'telegram',
@@ -6697,8 +6697,11 @@ void _apiWalk(dynamic n, String key, _ApiMedia m) {
       m.audio ??= n;
       return;
     }
-    if (_kHas(key, ['image', 'photo', 'pic', 'slide']) ||
-        RegExp(r'\.(jpe?g|png|webp)(\?|$)').hasMatch(low)) {
+    final looksVideo = RegExp(r'\.(mp4|m4v|mov|webm|m3u8)(\?|$)').hasMatch(low) ||
+        _kHas(key, ['video', 'mp4']);
+    if (!looksVideo &&
+        (_kHas(key, ['image', 'photo', 'pic', 'slide']) ||
+            RegExp(r'\.(jpe?g|png|webp)(\?|$)').hasMatch(low))) {
       m.images.add(n);
       return;
     }
@@ -6742,10 +6745,52 @@ String _idFromUrl(String url) {
   return DateTime.now().millisecondsSinceEpoch.toString();
 }
 
+/// Ubah entitas HTML (&#xab; &amp; dst) menjadi karakter biasa.
+String _htmlUnesc(String s) {
+  String code(int? c) =>
+      (c == null || c < 0 || c > 0x10FFFF) ? '' : String.fromCharCode(c);
+  var t = s.replaceAllMapped(RegExp(r'&#[xX]([0-9a-fA-F]+);'),
+      (m) => code(int.tryParse(m.group(1)!, radix: 16)));
+  t = t.replaceAllMapped(
+      RegExp(r'&#(\d+);'), (m) => code(int.tryParse(m.group(1)!)));
+  return t
+      .replaceAll('&nbsp;', ' ')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&apos;', "'")
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&amp;', '&');
+}
+
+/// Seperti _chain, tetapi mengutamakan hasil yang punya video/audio: hasil
+/// yang hanya berisi foto disimpan sebagai cadangan dan baru dipakai bila
+/// tidak ada cara lain yang memberi video.
+Future<MediaInfo> Function(String) _chainPreferMedia(
+    List<Future<MediaInfo> Function(String)> fns) {
+  return (url) async {
+    final errs = <String>[];
+    MediaInfo? photo;
+    for (final f in fns) {
+      try {
+        final i = await f(url);
+        if (i.video != null || i.audio != null) return i;
+        photo ??= i;
+      } catch (e) {
+        errs.add('$e'.replaceFirst('Exception: ', ''));
+      }
+    }
+    if (photo != null) return photo;
+    throw Exception(errs.join('  •  '));
+  };
+}
+
 Future<MediaInfo> _extractViaApi(String url) async {
   if (_rizkyKey.isEmpty) throw Exception('API key belum dipasang');
   final errs = <String>[];
-  for (final ep in ['aiov3', 'aiov2', 'aio']) {
+  MediaInfo? photoOnly;
+  final isIg = url.contains('instagram.com');
+  // 'instagram' = endpoint khusus Instagram (nama tebakan; dilewati bila 404)
+  for (final ep in [if (isIg) 'instagram', 'aiov3', 'aiov2', 'aio']) {
     try {
       final r = await http
           .get(Uri.parse('$_rizkyBase/api/$ep').replace(
@@ -6779,9 +6824,21 @@ Future<MediaInfo> _extractViaApi(String url) async {
         errs.add('$ep: tidak ada media');
         continue;
       }
-      final title = _apiStr(res, ['title', 'caption', 'desc', 'description']);
-      final author = _apiStr(
-          res, ['author', 'username', 'nickname', 'uploader', 'owner', 'channel']);
+      // Reel / video harus berisi video: bila endpoint ini hanya memberi foto,
+      // coba endpoint berikutnya (jangan berhenti di foto).
+      final isYt = RegExp(r'youtu\.?be').hasMatch(url);
+      final needVideo = isYt ||
+          RegExp(r'instagram\.com/(?:[^/]+/)?(?:reels?|tv)/').hasMatch(url) ||
+          RegExp(r'tiktok\.com/.*/video/').hasMatch(url);
+      if (needVideo && m.video == null && !(isYt && m.audio != null)) {
+        final keys = res is Map ? res.keys.take(8).join(',') : '${res.runtimeType}';
+        errs.add('$ep: tidak ada video (kunci: $keys; foto: ${m.images.length})');
+        continue;
+      }
+      final title =
+          _htmlUnesc(_apiStr(res, ['title', 'caption', 'desc', 'description']));
+      final author = _htmlUnesc(_apiStr(
+          res, ['author', 'username', 'nickname', 'uploader', 'owner', 'channel']));
       final thumb = _apiStr(res, ['thumbnail', 'cover', 'thumb']).isNotEmpty
           ? _apiStr(res, ['thumbnail', 'cover', 'thumb'])
           : m.thumb;
@@ -6789,7 +6846,7 @@ Future<MediaInfo> _extractViaApi(String url) async {
       final audio = m.audio;
       final image = m.images.isNotEmpty ? m.images.first : null;
       final shownTitle = title.isNotEmpty ? title : 'Media ${_idFromUrl(url)}';
-      return MediaInfo(
+      final info = MediaInfo(
         id: _idFromUrl(url),
         title: shownTitle,
         author: author,
@@ -6811,10 +6868,18 @@ Future<MediaInfo> _extractViaApi(String url) async {
         track: shownTitle,
         artist: author,
       );
+      // hanya foto: simpan sebagai cadangan, coba endpoint lain untuk video
+      if (video == null && audio == null && image != null) {
+        photoOnly ??= info;
+        errs.add('$ep: hanya foto (kunci: ${res is Map ? res.keys.take(8).join(',') : '-'})');
+        continue;
+      }
+      return info;
     } catch (e) {
       errs.add('$ep: $e');
     }
   }
+  if (photoOnly != null) return photoOnly;
   throw Exception('API: ${errs.join(' | ')}');
 }
 
@@ -6832,6 +6897,39 @@ Future<MediaInfo> Function(String) _chain(
     }
     throw Exception(errs.join('  •  '));
   };
+}
+
+/// YouTube: video dari API, tetapi suara diambil dari stream audio saja
+/// (kecil dan cepat). Bila gagal, suara diekstrak dari video API.
+Future<MediaInfo> _extractYoutubeHybrid(String url) async {
+  final api = await _extractViaApi(url);
+  final vid = _idFromUrl(url);
+  final apiVideo = api.video;
+  return MediaInfo(
+    id: api.id,
+    title: api.title,
+    author: api.author,
+    cover: api.cover,
+    video: apiVideo,
+    audio: (n, p) async {
+      try {
+        return await _ytGetAudio(vid, n, p).timeout(const Duration(seconds: 60));
+      } catch (_) {
+        if (apiVideo == null) rethrow;
+        final src = await apiVideo('$n.v', (x) => p(x * .85));
+        final out = File('${src.path}.m4a');
+        await _ffmpegRun(
+            ['-y', '-i', src.path, '-vn', '-c:a', 'aac', '-b:a', '192k', out.path]);
+        p(1);
+        return out;
+      }
+    },
+    audioExt: 'm4a',
+    image: api.image,
+    track: api.track,
+    artist: api.artist,
+    avatar: api.avatar,
+  );
 }
 
 Future<MediaInfo> _extractTikTok(String url) async {
@@ -6929,7 +7027,7 @@ Future<StreamManifest> _ytManifest(
   final f = clients == null
       ? yt.videos.streams.getManifest(id)
       : yt.videos.streams.getManifest(id, ytClients: clients);
-  return f.timeout(const Duration(seconds: 25));
+  return f.timeout(const Duration(seconds: 12));
 }
 
 AudioOnlyStreamInfo? _ytBestAudio(StreamManifest m) {
@@ -7143,10 +7241,10 @@ MediaInfo _fromUrls({
 }) {
   return MediaInfo(
     id: id,
-    title: title,
-    author: author,
+    title: _htmlUnesc(title),
+    author: _htmlUnesc(author),
     avatar: avatar,
-    track: title,
+    track: _htmlUnesc(title),
     cover: image ?? '',
     video: video == null ? null : (n, p) => _httpFetch(video, n, p),
     image: (image != null && video == null)
